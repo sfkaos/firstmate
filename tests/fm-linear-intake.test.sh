@@ -15,7 +15,7 @@
 # never triggers a build; a claim that would leave the issue in the queue status
 # is refused rather than dispatched twice; an ambiguous agent identity is
 # refused rather than bound to an arbitrary user; an unmapped team is handed
-# back by comment, unassign, and a move to Triage; absent or incomplete
+# back by comment, unassign, and a move to Shaping; absent or incomplete
 # configuration refuses with an actionable sentence instead of polling forever;
 # a rejected credential ends the poll instead of looping; and the API key never
 # reaches a result document, an event line, or a diagnostic.
@@ -76,9 +76,22 @@ if printf '%s' "$request" | grep -q 'users('; then
   cat "$FM_LINEAR_TEST_USERS"
   exit 0
 fi
+if printf '%s' "$request" | grep -q 'workflowStates'; then
+  cat "$FM_LINEAR_TEST_TEAM_STATES"
+  exit 0
+fi
 cat "$FM_LINEAR_TEST_ISSUES"
 SH
 chmod +x "$STUB"
+
+# The workflow statuses the mapped teams have, as `arm`'s one verification call
+# sees them: every team carries Todo, and Shaping alongside it.
+TEAM_STATES_OK="$TMP_ROOT/team-states-ok.json"
+cat > "$TEAM_STATES_OK" <<'EOF'
+200
+{"data":{"workflowStates":{"nodes":[{"name":"Todo","team":{"key":"CEE"}},{"name":"Shaping","team":{"key":"CEE"}},{"name":"In Progress","team":{"key":"CEE"}},{"name":"Todo","team":{"key":"LAY"}},{"name":"Shaping","team":{"key":"LAY"}}]}}}
+EOF
+export FM_LINEAR_TEST_TEAM_STATES="$TEAM_STATES_OK"
 
 USERS_OK="$TMP_ROOT/users-ok.json"
 printf '200\n{"data":{"users":{"nodes":[{"id":"%s"}]}}}\n' "$AGENT_ID" > "$USERS_OK"
@@ -393,6 +406,78 @@ adapter "$H" terminal "$TMP_ROOT/unknown.result" \
   || fail "every captured Linear result ends its poll generation"
 pass "the adapter arms, refuses duplicates, retires, classifies, and revalidates fields"
 
+# --- arm verifies the queue status against every mapped team -----------------
+# The status name is the whole trigger now, so a name no board has would arm
+# clean and then watch nothing for ever - indistinguishable from an empty queue.
+TEAM_STATES_PARTIAL="$TMP_ROOT/team-states-partial.json"
+cat > "$TEAM_STATES_PARTIAL" <<'EOF'
+200
+{"data":{"workflowStates":{"nodes":[{"name":"Todo","team":{"key":"CEE"}},{"name":"Backlog","team":{"key":"LAY"}},{"name":"Shaping","team":{"key":"LAY"}}]}}}
+EOF
+H="$TMP_ROOT/h-arm-verify"; new_home "$H"
+out=$(FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_TEAM_STATES="$TEAM_STATES_PARTIAL" \
+  "$ROOT/bin/fm-procevent-linear.sh" arm 2>&1); rc=$?
+[ "$rc" -ne 0 ] || fail "arming with a queue status a mapped team lacks must be refused"
+assert_contains "$out" "Todo" "the refusal names the queue status that is missing"
+assert_contains "$out" "LAY" "the refusal names the team it is missing from"
+assert_not_contains "$out" "armed: linear-intake" "a refused arm never reports success"
+assert_contains "$out" "Backlog" "the refusal lists what that team really has"
+assert_absent "$H/state/procevent/linear-intake.source" "a refused arm registers nothing"
+
+# Every mapped team missing it is named, not just the first.
+TEAM_STATES_NONE="$TMP_ROOT/team-states-none.json"
+cat > "$TEAM_STATES_NONE" <<'EOF'
+200
+{"data":{"workflowStates":{"nodes":[{"name":"Backlog","team":{"key":"CEE"}},{"name":"Backlog","team":{"key":"LAY"}}]}}}
+EOF
+out=$(FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_TEAM_STATES="$TEAM_STATES_NONE" \
+  "$ROOT/bin/fm-procevent-linear.sh" arm 2>&1); rc=$?
+[ "$rc" -ne 0 ] || fail "arming must be refused when no mapped team has the queue status"
+assert_contains "$out" CEE "the refusal names the first team missing the status"
+assert_contains "$out" LAY "the refusal names every other team missing it too"
+
+# A case difference is a missing status: the poller's match is exact.
+H_CASE="$TMP_ROOT/h-arm-case"; new_home "$H_CASE" 'LINEAR_QUEUE_STATUS=todo'
+out=$(FM_HOME="$H_CASE" FM_LINEAR_GRAPHQL_CMD="$STUB" \
+  "$ROOT/bin/fm-procevent-linear.sh" arm 2>&1); rc=$?
+[ "$rc" -ne 0 ] || fail "a queue status differing only in case must be refused"
+assert_contains "$out" "todo" "the refusal quotes the configured name that matches nothing"
+assert_absent "$H_CASE/state/procevent/linear-intake.source" "a case mismatch registers nothing"
+
+# A check that could not complete says exactly that, and never reads as verified.
+TEAM_STATES_DOWN="$TMP_ROOT/team-states-down.json"
+printf '503\n{"errors":[{"message":"upstream unavailable"}]}\n' > "$TEAM_STATES_DOWN"
+out=$(FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_TEAM_STATES="$TEAM_STATES_DOWN" \
+  "$ROOT/bin/fm-procevent-linear.sh" arm 2>&1); rc=$?
+[ "$rc" -ne 0 ] || fail "arming must be refused when the queue-status check cannot complete"
+assert_contains "$out" "did not complete" "an unreachable Linear says the check did not complete"
+assert_not_contains "$out" "armed: linear-intake" "an incomplete check never reports a verified arm"
+assert_absent "$H/state/procevent/linear-intake.source" "an incomplete check registers nothing"
+
+# And it arms once every mapped team really has the configured status.
+out=$(adapter "$H" arm)
+assert_contains "$out" "armed: linear-intake" "arm succeeds when every mapped team has the queue status"
+adapter "$H" retire >/dev/null
+pass "arm verifies the queue status on every mapped team and refuses by name when it is absent"
+
+# --- no credential-bearing file survives a command ---------------------------
+# The API key reaches the API through a mode-0600 header file. Its lifetime
+# belongs to the process and its traps, so nothing may be left in TMPDIR - and
+# the stub transport stages and releases that header exactly as curl does, so a
+# caller that closes it too early leaks here just as it would in production.
+CRED_TMP="$TMP_ROOT/credtmp"
+assert_no_credential_left() {  # <label>
+  local label=$1 leaked
+  leaked=$(grep -rl "$API_KEY" "$CRED_TMP" 2>/dev/null | tr '\n' ' ')
+  [ -z "$leaked" ] || fail "$label: a file holding the API key was left behind: $leaked"
+}
+H="$TMP_ROOT/h-credential"; new_home "$H"
+rm -rf "$CRED_TMP"; mkdir -p "$CRED_TMP"
+out=$(TMPDIR="$CRED_TMP" poll "$H" "$MATCH")
+assert_contains "$(doc_field "$out" status)" issue "the poller still reports its pickup"
+assert_no_credential_left "the poller"
+pass "the poller leaves no credential file behind"
+
 # --- end to end: a pickup becomes a durable wake and retires its source ------
 H="$TMP_ROOT/h-e2e"; new_home "$H"
 FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_ISSUES="$MATCH" \
@@ -498,7 +583,7 @@ chmod +x "$WRITE_STUB"
 STATES="$TMP_ROOT/client-states.json"
 cat > "$STATES" <<'EOF'
 200
-{"data":{"workflowStates":{"nodes":[{"id":"s1","name":"Todo","type":"unstarted"},{"id":"s2","name":"In Progress","type":"started"},{"id":"s3","name":"Shipping","type":"started"},{"id":"s4","name":"Shaping","type":"unstarted"},{"id":"s5","name":"Triage","type":"triage"}]}}}
+{"data":{"workflowStates":{"nodes":[{"id":"s1","name":"Todo","type":"unstarted"},{"id":"s2","name":"In Progress","type":"started"},{"id":"s3","name":"Shipping","type":"started"},{"id":"s4","name":"Shaping","type":"unstarted"}]}}}
 EOF
 export FM_LINEAR_TEST_WRITE_LOG="$TMP_ROOT/writes.log"
 : > "$FM_LINEAR_TEST_WRITE_LOG"
@@ -567,19 +652,19 @@ assert_contains "$out" "commented: CEE-42" "the failure is still reported as a c
 out=$(write_client check)
 assert_contains "$out" "state_blocked: (unset: comment only)" "check says the blocked slot is comment-only"
 assert_contains "$out" "queue_status: Todo" "check reports the resolved queue status"
-assert_contains "$out" "state_triage: Triage" "check reports the resolved triage status"
+assert_contains "$out" "state_shaping: Shaping" "check reports the resolved shaping status"
 pass "an unconfigured write-back slot comments instead of moving the issue"
 
-# --- the unroutable-team path comments, unassigns, and moves to Triage -------
+# --- the unroutable-team path comments, unassigns, and moves to Shaping ------
 : > "$FM_LINEAR_TEST_WRITE_LOG"
 out=$(printf 'team OPS has no LINEAR_TEAM_MAP entry\n' | write_client comment CEE-42)
 assert_contains "$out" "commented: CEE-42" "the unroutable path comments once"
 out=$(write_client unassign CEE-42)
 assert_contains "$out" "unassigned: CEE-42 (assignee cleared)" "the unroutable path clears the queue field"
 assert_grep 'assigneeId: null' "$FM_LINEAR_TEST_WRITE_LOG" "unassign clears the configured queue field"
-out=$(write_client move CEE-42 triage)
-assert_contains "$out" "moved: CEE-42 -> Triage" "the unroutable path moves the issue to Triage"
-assert_grep 's5' "$FM_LINEAR_TEST_WRITE_LOG" "the Triage move binds that team's Triage state id"
+out=$(write_client move CEE-42 shaping)
+assert_contains "$out" "moved: CEE-42 -> Shaping" "the unroutable path moves the issue to Shaping"
+assert_grep 's4' "$FM_LINEAR_TEST_WRITE_LOG" "the Shaping move binds that team's Shaping state id"
 # With delegate as the queue field it is the delegate that is cleared, so the
 # issue leaves the queue on the same half of the condition the poll matches.
 H_DELEGATE="$TMP_ROOT/h-unassign-delegate"; new_home "$H_DELEGATE" 'LINEAR_QUEUE_FIELD=delegate'
@@ -588,7 +673,33 @@ out=$(FM_HOME="$H_DELEGATE" FM_LINEAR_GRAPHQL_CMD="$WRITE_STUB" FM_LINEAR_TEST_I
   FM_LINEAR_TEST_STATES="$STATES" "$ROOT/bin/fm-linear.sh" unassign CEE-42)
 assert_contains "$out" "(delegate cleared)" "unassign follows the configured queue field"
 assert_grep 'delegateId: null' "$FM_LINEAR_TEST_WRITE_LOG" "the delegate field is what is cleared"
-pass "the unroutable-team path comments, unassigns, and moves the issue to Triage"
+pass "the unroutable-team path comments, unassigns, and moves the issue to Shaping"
+
+# --- the multi-request client leaves no credential file behind either --------
+# `move` is the longest path in the client: the issue query, the workflow-state
+# query, and the mutation are three separate requests, each inside a command
+# substitution. A header released between them would be restaged in a subshell
+# whose path no trap can ever reach, leaving one key file per request.
+rm -rf "$CRED_TMP"; mkdir -p "$CRED_TMP"
+out=$(TMPDIR="$CRED_TMP" FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$WRITE_STUB" \
+  FM_LINEAR_TEST_ISSUES="$CLIENT_ISSUE" FM_LINEAR_TEST_STATES="$STATES" \
+  "$ROOT/bin/fm-linear.sh" move CEE-42 in-progress)
+assert_contains "$out" "moved: CEE-42 -> In Progress" "the three-request move still succeeds"
+assert_no_credential_left "a three-request move"
+rm -rf "$CRED_TMP"; mkdir -p "$CRED_TMP"
+out=$(printf 'still here\n' | TMPDIR="$CRED_TMP" FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$WRITE_STUB" \
+  FM_LINEAR_TEST_ISSUES="$CLIENT_ISSUE" FM_LINEAR_TEST_STATES="$STATES" \
+  "$ROOT/bin/fm-linear.sh" comment CEE-42)
+assert_contains "$out" "commented: CEE-42" "the two-request comment still succeeds"
+assert_no_credential_left "a two-request comment"
+# A refusal partway through is still a clean exit for the credential.
+rm -rf "$CRED_TMP"; mkdir -p "$CRED_TMP"
+TMPDIR="$CRED_TMP" FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$WRITE_STUB" \
+  FM_LINEAR_TEST_ISSUES="$CLIENT_ISSUE" FM_LINEAR_TEST_STATES="$STATES" \
+  "$ROOT/bin/fm-linear.sh" move CEE-42 blocked >/dev/null 2>&1 \
+  && fail "the unconfigured slot must still be refused"
+assert_no_credential_left "a refused move"
+pass "no command leaves a file holding the API key in TMPDIR"
 
 # --- nothing in this feature can merge anything ------------------------------
 H="$TMP_ROOT/h-noremerge"; new_home "$H"

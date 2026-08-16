@@ -21,7 +21,7 @@
 # comment  Post a comment. The body is read from stdin, never from argv, so
 #          nothing about it is re-split, quoted, or visible in a process listing.
 # move     Move the issue to a configured workflow state. <slot> is one of
-#          in-progress, in-review, done, blocked, or triage, and the local
+#          in-progress, in-review, done, blocked, or shaping, and the local
 #          configuration owns which workspace state name each slot means, so a
 #          renamed column is a configuration edit rather than a code change.
 #          A slot with no configured state name is a refusal, not a guess: that
@@ -68,9 +68,13 @@ trap cleanup EXIT
 trap 'cleanup; exit 143' HUP INT TERM
 
 # One response file is live at a time; a command that makes several calls
-# releases the previous one here rather than leaving it behind.
+# releases the previous one here rather than leaving it behind. This releases
+# the response file ONLY. The credential header belongs to require_config and
+# the process traps for the whole run, because every request below runs inside a
+# command substitution: a header closed here would be reopened in a subshell
+# whose path never reaches the trap that has to remove it.
 stage_body() {
-  cleanup
+  [ -z "$BODY" ] || rm -f -- "$BODY"
   BODY=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-linear-body.XXXXXX") || die "cannot stage the Linear response"
 }
 
@@ -139,7 +143,7 @@ cmd_check() {
   printf 'state_in_review: %s\n' "$FM_LINEAR_STATE_IN_REVIEW"
   printf 'state_done: %s\n' "$FM_LINEAR_STATE_DONE"
   printf 'state_blocked: %s\n' "${FM_LINEAR_STATE_BLOCKED:-(unset: comment only)}"
-  printf 'state_triage: %s\n' "$FM_LINEAR_STATE_TRIAGE"
+  printf 'state_shaping: %s\n' "$FM_LINEAR_STATE_SHAPING"
 }
 
 cmd_show() {
@@ -268,8 +272,8 @@ cmd_move() {
     in-review)   want=$FM_LINEAR_STATE_IN_REVIEW;   setting=LINEAR_STATE_IN_REVIEW ;;
     done)        want=$FM_LINEAR_STATE_DONE;        setting=LINEAR_STATE_DONE ;;
     blocked)     want=$FM_LINEAR_STATE_BLOCKED;     setting=LINEAR_STATE_BLOCKED ;;
-    triage)      want=$FM_LINEAR_STATE_TRIAGE;      setting=LINEAR_STATE_TRIAGE ;;
-    *) die "unknown state slot: $slot (expected in-progress, in-review, done, blocked, or triage)" ;;
+    shaping)     want=$FM_LINEAR_STATE_SHAPING;     setting=LINEAR_STATE_SHAPING ;;
+    *) die "unknown state slot: $slot (expected in-progress, in-review, done, blocked, or shaping)" ;;
   esac
   # An unconfigured slot means this board has no status for that milestone, so
   # the milestone is comment-only. Refusing here is what keeps that a stated
@@ -281,9 +285,11 @@ cmd_move() {
   # status name. A configured In Progress that resolves back to that same status
   # would move the issue nowhere while reporting success, and the next poll would
   # pick the same issue up and dispatch it a second time.
-  if [ "$slot" = in-progress ] \
-    && [ "$(printf '%s' "$RESOLVED_STATE_NAME" | tr '[:upper:]' '[:lower:]')" \
-       = "$(printf '%s' "$FM_LINEAR_QUEUE_STATUS" | tr '[:upper:]' '[:lower:]')" ]; then
+  # The comparison is exact against the name Linear really holds the state under,
+  # which is the one rule the poller's filter, its client-side re-check, and the
+  # arm-time verification all apply. A looser rule here would let a case
+  # difference pass one gate and fail another.
+  if [ "$slot" = in-progress ] && [ "$RESOLVED_STATE_NAME" = "$FM_LINEAR_QUEUE_STATUS" ]; then
     printf 'error: claiming %s would leave it in the queue status "%s"\n' "$ISSUE_IDENTIFIER" "$RESOLVED_STATE_NAME" >&2
     printf 'LINEAR_STATE_IN_PROGRESS must name a status the queue does not match, or LINEAR_QUEUE_STATUS is wrong\n' >&2
     printf 'available states:\n' >&2

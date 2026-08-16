@@ -46,6 +46,11 @@
 #   fm_linear_project_for_team <key>   - registered project for a Linear team key
 #   fm_linear_resolve_user_id          - resolve the workspace user id for the
 #                                        configured identity into FM_LINEAR_USER_ID
+#   fm_linear_team_keys_json           - the mapped team keys as a JSON array
+#   fm_linear_verify_queue_status      - confirm the configured queue status name
+#                                        exists on every mapped team; on failure
+#                                        sets FM_LINEAR_VERIFY_ERROR and
+#                                        FM_LINEAR_VERIFY_DETAIL and returns 1
 #   fm_linear_team_key_valid / _identifier_valid / _issue_id_valid / _url_valid
 #
 # NOT YET EXERCISED AGAINST A LIVE WORKSPACE. Every GraphQL document here is
@@ -60,7 +65,10 @@
 # that reads the request JSON on stdin and writes the HTTP status code on its
 # first line followed by the JSON body, which is exactly the pair the curl path
 # produces. It exists so the match/no-match logic can be exercised against real
-# processes with no network and no credential; production never sets it.
+# processes with no network; production never sets it. It replaces the HTTP call
+# only - the credential header is staged and released identically under both
+# transports, so a caller that mishandles the header's lifetime leaks under the
+# stub exactly as it would against curl.
 
 FM_LINEAR_API_URL_DEFAULT=https://api.linear.app/graphql
 FM_LINEAR_POLL_INTERVAL_DEFAULT=60
@@ -150,7 +158,7 @@ fm_linear_load_config() {
   FM_LINEAR_STATE_IN_REVIEW=
   FM_LINEAR_STATE_DONE=
   FM_LINEAR_STATE_BLOCKED=
-  FM_LINEAR_STATE_TRIAGE=
+  FM_LINEAR_STATE_SHAPING=
 
   file=$(fm_linear_config_path)
   if [ ! -e "$file" ]; then
@@ -175,7 +183,7 @@ fm_linear_load_config() {
   # shellcheck disable=SC2034 # Output global read by sourcing callers; it has no
   # default, so nothing here reads it back.
   FM_LINEAR_STATE_BLOCKED=$(fm_linear_env_get LINEAR_STATE_BLOCKED "$file")
-  FM_LINEAR_STATE_TRIAGE=$(fm_linear_env_get LINEAR_STATE_TRIAGE "$file")
+  FM_LINEAR_STATE_SHAPING=$(fm_linear_env_get LINEAR_STATE_SHAPING "$file")
 
   [ -n "$FM_LINEAR_FIELD" ] || FM_LINEAR_FIELD=assignee
   [ -n "$FM_LINEAR_INTERVAL" ] || FM_LINEAR_INTERVAL=$FM_LINEAR_POLL_INTERVAL_DEFAULT
@@ -184,7 +192,7 @@ fm_linear_load_config() {
   [ -n "$FM_LINEAR_STATE_IN_PROGRESS" ] || FM_LINEAR_STATE_IN_PROGRESS='In Progress'
   [ -n "$FM_LINEAR_STATE_IN_REVIEW" ] || FM_LINEAR_STATE_IN_REVIEW='In Review'
   [ -n "$FM_LINEAR_STATE_DONE" ] || FM_LINEAR_STATE_DONE='Done'
-  [ -n "$FM_LINEAR_STATE_TRIAGE" ] || FM_LINEAR_STATE_TRIAGE='Triage'
+  [ -n "$FM_LINEAR_STATE_SHAPING" ] || FM_LINEAR_STATE_SHAPING='Shaping'
   # LINEAR_STATE_BLOCKED has no default on purpose: this workspace has no such
   # status, and inventing one would make every failure path a refused move. An
   # unset write-back slot means "comment only, leave the issue where it is".
@@ -302,11 +310,12 @@ fm_linear_sanitize_line() {
 # calling script's own shell, not from inside a command substitution, so the
 # path is visible to the exit and signal traps that release it: a request can be
 # interrupted mid-curl, and a credential left in TMPDIR is the one leak this
-# library exists to prevent. Idempotent. With the test transport in play no
-# credential is ever written.
+# library exists to prevent. Idempotent.
+# The test transport deliberately shares this exact lifecycle even though it
+# never reads the file, so a caller that closes the header too early leaks the
+# same way under the stub as it would against curl, and a test can see it.
 fm_linear_open_auth_header() {
   local header
-  [ -z "${FM_LINEAR_GRAPHQL_CMD:-}" ] || return 0
   [ -z "${FM_LINEAR_AUTH_HEADER:-}" ] || return 0
   header=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-linear-auth.XXXXXX") || return 1
   chmod 600 "$header" 2>/dev/null || { rm -f -- "$header"; return 1; }
@@ -328,6 +337,11 @@ fm_linear_close_auth_header() {
 fm_linear_post() {
   local request=$1 body=$2 code rc raw
   [ -r "$request" ] || return 2
+  # Ahead of the transport branch so both transports have the same credential
+  # lifecycle. A caller that owns the header correctly makes this a no-op; a
+  # caller that released it early stages a fresh one here, inside a command
+  # substitution, and that is exactly the leak a test has to be able to see.
+  fm_linear_open_auth_header || return 2
   if [ -n "${FM_LINEAR_GRAPHQL_CMD:-}" ]; then
     raw=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-linear-stub.XXXXXX") || return 2
     if ! "$FM_LINEAR_GRAPHQL_CMD" < "$request" > "$raw" 2>/dev/null; then
@@ -348,7 +362,6 @@ fm_linear_post() {
   # The key reaches curl only through the process's header file, so it is never
   # an argument and never visible in a process listing. Its removal belongs to
   # the caller's traps, which survive a signal delivered while curl is running.
-  fm_linear_open_auth_header || return 2
   code=$(curl -m 30 -s -o "$body" -w '%{http_code}' \
     -X POST \
     -H "@$FM_LINEAR_AUTH_HEADER" \
@@ -488,4 +501,88 @@ fm_linear_resolve_user_id() {
   # shellcheck disable=SC2034 # Output globals read by sourcing callers.
   FM_LINEAR_IDENTITY_ERROR="no Linear user matches the configured agent identity by email, display name, or name"
   return 1
+}
+
+# --- queue status verification -----------------------------------------------
+
+# Print the mapped team keys as a JSON array, for binding as a GraphQL variable.
+fm_linear_team_keys_json() {
+  local entry out=
+  for entry in ${FM_LINEAR_TEAM_MAP//,/ }; do
+    out+="${entry%%=*}"$'\n'
+  done
+  printf '%s' "$out" | jq -Rs 'split("\n") | map(select(length > 0))'
+}
+
+# Confirm the configured queue status name exists on every mapped team.
+#
+# A silently dead trigger is the worst outcome this integration can have,
+# because it is indistinguishable from an empty queue: the poller blocks, arm
+# reported success, and the captain believes intake is live. The name is now the
+# whole trigger, so a typo, a case difference, or a column renamed in Linear
+# has to be caught somewhere - and it is caught here, once, where an operator is
+# present, rather than on every poll.
+#
+# The comparison is exact, the same rule the poller's server filter and
+# client-side re-check apply, so a name that passes here is a name that matches.
+#
+# On failure sets FM_LINEAR_VERIFY_ERROR to one sentence and
+# FM_LINEAR_VERIFY_DETAIL to the states listing, and returns 1. A check that
+# could not complete at all - Linear unreachable, credential rejected - says so
+# in its own words and is never phrased as a verified result.
+fm_linear_verify_queue_status() {
+  local body teams query code class missing key
+  FM_LINEAR_VERIFY_ERROR=
+  FM_LINEAR_VERIFY_DETAIL=
+  teams=$(fm_linear_team_keys_json 2>/dev/null) || teams=
+  if [ -z "$teams" ] || [ "$teams" = '[]' ]; then
+    FM_LINEAR_VERIFY_ERROR="LINEAR_TEAM_MAP names no teams to verify the queue status against"
+    return 1
+  fi
+  body=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-linear-verify.XXXXXX") || {
+    FM_LINEAR_VERIFY_ERROR="cannot verify the queue status: no temporary file could be staged for the response"
+    return 1
+  }
+  # shellcheck disable=SC2016 # $teams is the GraphQL variable this binds, not a shell expansion.
+  query='query($teams: [String!]) {
+  workflowStates(first: 250, filter: { team: { key: { in: $teams } } }) {
+    nodes { name team { key } }
+  }
+}'
+  code=$(fm_linear_query "$query" "$(jq -n --argjson t "$teams" '{teams:$t}')" "$body") || {
+    rm -f -- "$body"
+    FM_LINEAR_VERIFY_ERROR="cannot verify the queue status: the workflow-status request could not be built"
+    return 1
+  }
+  class=$(fm_linear_result_class "$code" "$body")
+  if [ "$class" != ok ]; then
+    FM_LINEAR_VERIFY_ERROR="cannot verify the queue status because the check did not complete ($class): $(fm_linear_result_detail "$code" "$body")"
+    rm -f -- "$body"
+    return 1
+  fi
+  missing=$(jq -r --arg s "$FM_LINEAR_QUEUE_STATUS" --argjson t "$teams" '
+    [ .data.workflowStates.nodes[]? ] as $nodes
+    | [ $t[]
+        | . as $team
+        | select( any($nodes[]; (.team.key // "") == $team and (.name // "") == $s) | not ) ]
+    | join(" ")
+  ' "$body" 2>/dev/null) || missing=
+  if [ -n "$missing" ]; then
+    # shellcheck disable=SC2034 # Output globals read by sourcing callers.
+    FM_LINEAR_VERIFY_ERROR="no workflow status named \"$FM_LINEAR_QUEUE_STATUS\" on mapped team(s): $missing"
+    # shellcheck disable=SC2034 # Output globals read by sourcing callers.
+    FM_LINEAR_VERIFY_DETAIL=$(
+      for key in $missing; do
+        printf 'team %s has:\n' "$key"
+        if jq -e --arg k "$key" 'any(.data.workflowStates.nodes[]?; (.team.key // "") == $k)' "$body" >/dev/null 2>&1; then
+          jq -r --arg k "$key" '.data.workflowStates.nodes[]? | select((.team.key // "") == $k) | "  " + (.name // "")' "$body"
+        else
+          printf '  (no workflow statuses were returned for this team; check the team key and the identity'"'"'s access to it)\n'
+        fi
+      done
+    )
+    rm -f -- "$body"
+    return 1
+  fi
+  rm -f -- "$body"
 }

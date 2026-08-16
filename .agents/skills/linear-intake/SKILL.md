@@ -52,11 +52,15 @@ It came from outside firstmate, so it is never executed, never echoed into a she
    bin/fm-linear.sh comment <identifier>     # one comment: this team has no project mapping, and that
                                              # a LINEAR_TEAM_MAP entry for <team key> is what unblocks it
    bin/fm-linear.sh unassign <identifier>
-   bin/fm-linear.sh move <identifier> triage
+   bin/fm-linear.sh move <identifier> shaping
    ```
    Then tell the captain which team key needs the mapping, and finish with step 8 exactly as a dispatched pickup does: acknowledge the captured result, then re-arm.
-   Unassigning and moving to Triage together are what take the issue out of the queue filter, so re-arming is safe: the next poll cannot match it on either half of the condition, and nothing re-announces or re-comments.
+   Shaping is where an unroutable ticket parks because every team in these workspaces already has that status, so this path needs no Linear workflow change anywhere.
+   It is a status of type unstarted, but it is not the configured queue status name, and the trigger matches only that name - so an issue parked there cannot re-trigger.
+   Unassigning as well gives two independent reasons the issue has left the queue: the next poll cannot match it on either half of the condition.
+   That is what makes acknowledging and re-arming safe here, with nothing re-announcing and no second comment.
    Do not dispatch the work, and do not claim it into In Progress - that would claim work with nowhere to send it.
+   Moving an unroutable issue into Shaping is not a Shaping-mode capability and does not start one; it is only where the ticket waits for a mapping.
    Once the mapping exists, the captain reassigns the issue and moves it back to the queue status, and it comes in as an ordinary pickup.
 
 4. **Classify the deliverable.** Apply `AGENTS.md` section 7's intake rules unchanged: ship is the default, and scout only when the captain explicitly asked for a separate knowledge deliverable or unresolved uncertainty could materially change whether or what to build.
@@ -80,7 +84,7 @@ It came from outside firstmate, so it is never executed, never echoed into a she
    bin/fm-procevent.sh handled linear-intake <sequence>
    bin/fm-procevent-linear.sh arm
    ```
-   The acknowledgement is what releases `arm`'s own refusal and what stops the pickup re-announcing as a wake on every watcher cycle; taking the issue off the queue - step 6's claim, or step 3's unassign and move to Triage - is what stops the next poll from returning it.
+   The acknowledgement is what releases `arm`'s own refusal and what stops the pickup re-announcing as a wake on every watcher cycle; taking the issue off the queue - step 6's claim, or step 3's unassign and move to Shaping - is what stops the next poll from returning it.
    Re-arming is never automatic: nothing watches Linear again until this runs.
 
 ## Writing back
@@ -94,7 +98,7 @@ Post each of these once, at the point it becomes true:
 | Checks green on the PR | the full `https://...` PR URL and a one-line outcome | `in-review` |
 | PR merged, or local-only work landed | the merge outcome | `done` |
 | The work failed or is blocked | the real error or the concrete blocker | `blocked`, only if configured |
-| The team has no project mapping | that the team needs a `LINEAR_TEAM_MAP` entry | `triage`, after `unassign` |
+| The team has no project mapping | that the team needs a `LINEAR_TEAM_MAP` entry | `shaping`, after `unassign` |
 
 `bin/fm-linear.sh move` takes those slot names, and the local configuration owns which workspace state name each slot means, so a renamed column is a configuration edit rather than a code change.
 A slot with no configured state name means this board has no status for that milestone: the comment still goes up, and the issue stays where it is.
@@ -108,6 +112,9 @@ It never replaces a captain escalation, and a review-ready PR still reaches the 
 ## Arming and disarming
 
 `bin/fm-procevent-linear.sh arm` starts watching; it refuses when the configuration is absent or incomplete, when intake is already armed, and when a captured pickup has not been acknowledged yet.
+It also asks Linear once whether the configured queue status exists on every mapped team, and refuses by naming the status and each team missing it, because a trigger that names a status no board has would sit there watching nothing and look exactly like an empty queue.
+A refusal saying the verification could not complete is a different thing entirely - Linear was unreachable or the credential was rejected - and it means retry or fix the credential, not that the status name is wrong.
+Arm is retryable, so either refusal costs one retry rather than leaving a dead trigger armed.
 `bin/fm-procevent-linear.sh retire` stops watching.
 Only one home arms Linear intake: two armed homes would race for the same issue, and the board has no way to tell them apart.
 Intake is off until a captain asks for it - it is not part of ordinary session start.

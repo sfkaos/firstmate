@@ -16,8 +16,13 @@
 #            "linear-intake". Refuses when the Linear configuration is absent or
 #            incomplete, when the source is already armed, and when a captured
 #            pickup has not been acknowledged yet, so re-arming can never drop a
-#            pickup on the floor. The runner starts it on the watcher's next
-#            cycle; arm never blocks on the queue.
+#            pickup on the floor. It also makes ONE call to Linear to confirm the
+#            configured queue status exists on every mapped team, because a
+#            trigger that names a status no board has is silently dead and looks
+#            exactly like an empty queue; that check belongs here, where an
+#            operator is present, and never on the poll path. The runner starts
+#            the poller on the watcher's next cycle; arm never blocks on the
+#            queue itself.
 # classify   Print the outcome class a handler should act on: issue, empty,
 #            config-error, auth-error, api-error, invalid, or unknown.
 # terminal   Exit 0. Every captured Linear result ends this poll generation -
@@ -34,7 +39,7 @@
 #
 # RE-ARMING AFTER A PICKUP. The handling skill takes the issue off the queue -
 # by moving it out of the queue status, or, when the team has no project
-# mapping, by unassigning it and moving it to Triage - acknowledges the captured
+# mapping, by unassigning it and moving it to Shaping - acknowledges the captured
 # result with `bin/fm-procevent.sh handled`, and then runs `arm` again. That
 # order matters: the acknowledgement is what releases arm's own refusal, and
 # taking the issue off the queue first is what stops the next poll from
@@ -70,7 +75,12 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 SOURCE_ID=${FM_LINEAR_SOURCE_ID:-linear-intake}
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
-usage() { sed -n '2,53p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,58p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+
+# arm reaches Linear, so this process can hold the credential header; releasing
+# it belongs to these traps, exactly as in the poller and the client.
+trap 'fm_linear_close_auth_header' EXIT
+trap 'fm_linear_close_auth_header; exit 143' HUP INT TERM
 
 cmd_source_id() {
   fm_procevent_source_id_valid "$SOURCE_ID" || die "source id must be path-safe: $SOURCE_ID"
@@ -93,9 +103,25 @@ cmd_arm() {
   pending=$(fm_procevent_pending "$STATE" | grep -c "/$SOURCE_ID\." || true)
   [ "$pending" -eq 0 ] \
     || die "a captured Linear pickup is still unacknowledged; handle it before re-arming: $SOURCE_ID"
+  # Last, after every cheap local check, because it is the one step that costs a
+  # network call. Arming with a queue status no mapped team has would leave a
+  # trigger that can never fire and reports nothing, which is indistinguishable
+  # from an empty queue; arm is retryable, so refusing here costs one retry.
+  fm_linear_open_auth_header || die "cannot stage the Linear credential"
+  if ! fm_linear_verify_queue_status; then
+    printf 'error: %s\n' "$FM_LINEAR_VERIFY_ERROR" >&2
+    if [ -n "$FM_LINEAR_VERIFY_DETAIL" ]; then
+      printf 'available states:\n' >&2
+      printf '%s\n' "$FM_LINEAR_VERIFY_DETAIL" >&2
+    fi
+    printf 'set LINEAR_QUEUE_STATUS in %s to the status this board really queues work in\n' \
+      "$(fm_linear_config_path)" >&2
+    exit 1
+  fi
   "$SCRIPT_DIR/fm-procevent.sh" register linear "$SOURCE_ID" -- "$SCRIPT_DIR/fm-linear-poll.sh" || exit 1
   printf 'armed: %s\n' "$SOURCE_ID"
-  printf 'watching Linear for %s work in the %s column\n' "$FM_LINEAR_FIELD" "$FM_LINEAR_QUEUE_STATUS"
+  printf 'watching Linear for %s work in the %s column (verified on every mapped team)\n' \
+    "$FM_LINEAR_FIELD" "$FM_LINEAR_QUEUE_STATUS"
   printf 'starts on the watcher'"'"'s next cycle; or run: bin/fm-procevent.sh reconcile\n'
 }
 
