@@ -482,7 +482,7 @@ Polling is deliberate rather than a webhook: firstmate runs on a laptop with no 
 The poller is a plain GraphQL client with no MCP connector, because it runs as a supervised background child outside any model turn.
 Linear's board is the only queue state: the match requires the queue status, and firstmate claims a pickup by moving the issue to In Progress, so the issue leaves the queue by the same act that claims it and there is no local seen-issues record to drift.
 `bin/fm-linear.sh move <identifier> in-progress` refuses when the state it resolves to is the queue status itself, so a configuration that would claim an issue without taking it off the queue is a loud refusal rather than the same work dispatched twice.
-An issue on a team with no `LINEAR_TEAM_MAP` entry is handed back rather than guessed at: firstmate comments once explaining that the team needs a mapping, unassigns itself, and moves the issue to `LINEAR_STATE_SHAPING`, which takes it out of the queue filter on both halves at once so nothing loops.
+An issue on a team with no `LINEAR_TEAM_MAP` entry is handed back rather than guessed at: firstmate unassigns itself and moves the issue to `LINEAR_STATE_SHAPING`, which takes it out of the queue filter on both halves at once so nothing loops, and only then comments once explaining that the team needs a mapping.
 Shaping is where it parks because every team in these workspaces already has that status: it is of type unstarted but is not the queue status name, so a parked issue cannot re-trigger.
 
 `LINEAR_QUEUE_FIELD` selects which issue field has to hold the identity, `assignee` (the default) or `delegate` (Linear's field for a native agent); it is a closed set, so an unrecognized value is refused rather than passed through to the API.
