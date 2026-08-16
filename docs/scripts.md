@@ -67,6 +67,10 @@ The shared no-mistakes gate refusal for fleet lifecycle entrypoints is summarize
 | `fm-secondmate-report.sh` | Optional helper to append a correlated parent status or document-pointer report       |
 | `fm-procevent-remote-reply.sh` | Relay the remote-secondmate status stream through non-destructive process-event deltas |
 | `fm-procevent-when.sh`   | Fire a trust-bound deterministic action at most once when its registered condition holds, then wake with the outcome |
+| `fm-procevent-linear.sh` | Keep one Linear queue poller armed so assigned To Do work becomes a durable wake, and read its captured pickup |
+| `fm-linear-poll.sh`      | Block until an issue assigned to the configured Linear identity sits in a To Do column, then report it once |
+| `fm-linear.sh`           | Read one Linear issue below an untrusted-content marker, comment on it, and move it between configured workflow states |
+| `fm-linear-lib.sh`       | Shared Linear configuration, credential handling, GraphQL transport, and result-field validation |
 | `fm-gate-refuse-lib.sh`  | Shared no-mistakes gate-context refusal for fleet lifecycle entrypoints               |
 | `fm-watch-arm.sh`        | Verified home-scoped watcher arm wrapper with loud cycle endings and bounded lifecycle ledger |
 | `fm-watch-checkpoint.sh` | Run one bounded foreground watcher checkpoint for Codex-style supervision            |

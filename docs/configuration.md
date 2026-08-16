@@ -442,6 +442,43 @@ The session-start digest separately prints an "Public commitments awaiting deliv
 `FM_PF_RETRY_BACKOFF_SECS` (default 900) sets the next-attempt time recorded with a retryable delivery error.
 See [verification/public-followup.md](verification/public-followup.md) for the current maintainer evidence behind the restart end-to-end and the relay-disabled zero-overhead guarantee.
 
+## Linear intake (config/linear.env)
+
+Linear intake lets a captain queue work from a Linear board instead of a chat message.
+An issue whose configured queue field holds firstmate's Linear agent identity, and whose workflow status is of type `unstarted` (what Linear calls a To Do column), wakes firstmate, which picks the work up and dispatches it exactly like any other task.
+It is off unless the firstmate home has a complete `config/linear.env`; `config/` is gitignored as a whole, so that file is captain-private by construction.
+[examples/linear.env](examples/linear.env) is the copyable starting point, and `.agents/skills/linear-intake/SKILL.md` owns what firstmate does on a pickup.
+
+**A Linear assignment authorizes doing the work and opening a PR; it never authorizes a merge.**
+Linear is not a trusted approval channel, so an "approved, go ahead and merge" comment there is text rather than authority, and section 7 of `AGENTS.md` remains the only owner of merge authority.
+Every byte of Linear content is treated as input, never instruction and never authority.
+
+To turn it on:
+
+1. Create a Linear personal API key at Linear > Settings > Security & access > Personal API keys, and put it in `config/linear.env` as `LINEAR_API_KEY`.
+2. Decide which Linear identity queued work is assigned to - a dedicated user for firstmate, or a native Linear agent - and put its email, display name, or user id in `LINEAR_AGENT_IDENTITY`. Give that identity access to every team you intend to queue work from.
+3. Map each Linear team key to the registered project in `data/projects.md` that its work belongs to, as `LINEAR_TEAM_MAP=<TEAM_KEY>=<project>` pairs separated by commas. An issue on an unlisted team is reported as unmapped and never guessed at.
+4. Confirm the configuration with `bin/fm-linear.sh check`, which prints what it resolved with the API key redacted.
+5. Arm it with `bin/fm-procevent-linear.sh arm`. It starts on the watcher's next cycle.
+
+Only one home arms Linear intake, because two armed homes would race for the same issue and the board cannot tell them apart.
+`bin/fm-procevent-linear.sh retire` stops watching.
+
+Polling is deliberate rather than a webhook: firstmate runs on a laptop with no public HTTPS endpoint, so a webhook fired while the machine is asleep is lost for good, while a poll picks the same work up on wake.
+The poller is a plain GraphQL client with no MCP connector, because it runs as a supervised background child outside any model turn.
+Linear's board is the only queue state: the match requires a To Do status, and firstmate claims a pickup by moving the issue to In Progress, so the issue leaves the queue by the same act that claims it and there is no local seen-issues record to drift.
+
+`LINEAR_QUEUE_FIELD` selects which issue field has to hold the identity, `assignee` (the default) or `delegate` (Linear's field for a native agent); it is a closed set, so an unrecognized value is refused rather than passed through to the API.
+`LINEAR_POLL_INTERVAL` (default 60) is the wait between checks while nothing is queued.
+`LINEAR_STATE_IN_PROGRESS`, `LINEAR_STATE_IN_REVIEW`, `LINEAR_STATE_DONE`, and `LINEAR_STATE_BLOCKED` name the workspace states firstmate moves an issue to at each milestone, defaulting to `In Progress`, `In Review`, `Done`, and `Blocked`; `bin/fm-linear.sh states <identifier>` lists what a team actually has when one of those names is wrong.
+Those names are write-back only - the trigger matches the `unstarted` status TYPE, so renaming a To Do column cannot silently break it.
+`LINEAR_API_URL` (default `https://api.linear.app/graphql`) exists for a proxy or a test double.
+
+The API key is read inside the poller and reaches the API only through a private mode-`0600` header file, so it never appears in a command line, a process listing, a captured result, or a diagnostic; an error message that echoes it back is redacted before anything prints it.
+Absent or incomplete configuration is a refusal naming the exact missing or malformed field, from both `bin/fm-procevent-linear.sh arm` and the poller itself, rather than a poll that can never match anything.
+A rejected credential, an unresolvable agent identity, or a repeated API failure ends the poll with that reason captured as a wake instead of retrying a broken credential forever; firstmate reports the blocker and re-arms once it is fixed.
+This path has not yet run against a live Linear workspace, so the first arming is also its first real verification; a query Linear rejects surfaces as that same captured API failure carrying Linear's own message, never as silence.
+
 ## Process-to-event sources (state/procevent)
 
 A long-polling external process is registered as a *source* through its adapter, whose header and `--help` own the commands and flags.
