@@ -1,0 +1,19 @@
+--- the board: CEE-42 is assigned to firstmate and sits in the team's queue column ---
+  CEE-42  status="Up next"  (type=unstarted, the first column)  assignee=firstmate
+
+$ bin/fm-linear-poll.sh --once     # config still says LINEAR_QUEUE_STATUS=Todo
+linear: linear-intake
+status: empty
+detail:
+no issue is assigned to the configured identity in the Todo column
+[exit 0]
+
+$ bin/fm-procevent-linear.sh arm   # the arm-time check is what catches the rename
+error: a configured workflow status does not exist on every mapped team
+LINEAR_QUEUE_STATUS "Todo" is missing from team(s): CEE
+team CEE has:
+  Up next
+  Shaping
+  In Progress
+correct that setting in /var/folders/tp/3z9tsp4j6t54yn4mk1z8dfwc0000gn/T/no-mistakes-evidence/01M048T5XSY67XJQ2T8HRAZEZV/sandbox-rename/home/config/linear.env to match what these boards really call the status
+[exit 1]
