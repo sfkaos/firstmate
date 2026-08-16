@@ -10,12 +10,15 @@
 # implementation-source bytes.
 #
 # The load-bearing guarantees pinned below: an issue is picked up only when the
-# configured identity holds it AND its workflow state is of type unstarted; a
-# renamed To Do column cannot change that; an unmapped team is reported rather
-# than guessed; absent or incomplete configuration refuses with an actionable
-# sentence instead of polling forever; a rejected credential ends the poll
-# instead of looping; and the API key never reaches a result document, an event
-# line, or a diagnostic.
+# configured identity holds it AND its workflow status name is exactly the
+# configured queue status, so another unstarted-type status such as Shaping
+# never triggers a build; a claim that would leave the issue in the queue status
+# is refused rather than dispatched twice; an ambiguous agent identity is
+# refused rather than bound to an arbitrary user; an unmapped team is handed
+# back by comment, unassign, and a move to Triage; absent or incomplete
+# configuration refuses with an actionable sentence instead of polling forever;
+# a rejected credential ends the poll instead of looping; and the API key never
+# reaches a result document, an event line, or a diagnostic.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -91,10 +94,12 @@ export FM_LINEAR_TEST_USERS="$USERS_OK"
 export FM_LINEAR_TEST_REQUEST_LOG="$TMP_ROOT/requests.log"
 : > "$FM_LINEAR_TEST_REQUEST_LOG"
 
-# issue_node <id> <identifier> <team> <state-type> <owner-id> <created>
+# issue_node <id> <identifier> <team> <status-name> <owner-id> <created> [status-type]
+# The poller selects only the status NAME, so that is what the node carries; the
+# optional type is included where a scenario turns on it being unstarted.
 issue_node() {
-  printf '{"id":"%s","identifier":"%s","url":"https://linear.app/acme/issue/%s","createdAt":"%s","team":{"key":"%s"},"state":{"type":"%s"},"actor":{"id":"%s"}}' \
-    "$1" "$2" "$2" "$6" "$3" "$4" "$5"
+  printf '{"id":"%s","identifier":"%s","url":"https://linear.app/acme/issue/%s","createdAt":"%s","team":{"key":"%s"},"state":{"name":"%s","type":"%s"},"actor":{"id":"%s"}}' \
+    "$1" "$2" "$2" "$6" "$3" "$4" "${7:-unstarted}" "$5"
 }
 
 # issues_response <file> <node-json>...
@@ -142,7 +147,7 @@ doc_field() {  # <document> <field>
 H="$TMP_ROOT/h-match"; new_home "$H"
 MATCH="$TMP_ROOT/issues-match.json"
 issues_response "$MATCH" \
-  "$(issue_node aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee CEE-42 CEE unstarted "$AGENT_ID" 2026-08-01T00:00:00Z)"
+  "$(issue_node aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee CEE-42 CEE Todo "$AGENT_ID" 2026-08-01T00:00:00Z)"
 out=$(poll "$H" "$MATCH"); rc=$?
 expect_code 0 "$rc" "a matching issue exits 0"
 assert_contains "$(doc_field "$out" status)" issue "a queued assigned issue is reported as a pickup"
@@ -152,17 +157,17 @@ assert_contains "$(doc_field "$out" team_key)" CEE "the pickup names the Linear 
 assert_contains "$(doc_field "$out" project)" ceel-application "the mapped team resolves to its registered project"
 assert_contains "$(doc_field "$out" url)" "https://linear.app/acme/issue/CEE-42" "the pickup carries the issue URL"
 assert_not_contains "$out" "$API_KEY" "the API key never reaches the result document"
-pass "a To Do issue held by the configured identity is picked up with validated fields"
+pass "an issue in the queue status held by the configured identity is picked up with validated fields"
 
 # --- non-matching issues are ignored, and the oldest match wins --------------
 H="$TMP_ROOT/h-filter"; new_home "$H"
 FILTER="$TMP_ROOT/issues-filter.json"
 issues_response "$FILTER" \
-  "$(issue_node 11111111-1111-1111-1111-111111111111 CEE-1 CEE unstarted "$OTHER_ID" 2026-01-01T00:00:00Z)" \
-  "$(issue_node 22222222-2222-2222-2222-222222222222 CEE-2 CEE started "$AGENT_ID" 2026-01-02T00:00:00Z)" \
-  "$(issue_node 33333333-3333-3333-3333-333333333333 CEE-3 CEE completed "$AGENT_ID" 2026-01-03T00:00:00Z)" \
-  "$(issue_node 44444444-4444-4444-4444-444444444444 CEE-4 CEE unstarted "$AGENT_ID" 2026-06-01T00:00:00Z)" \
-  "$(issue_node 55555555-5555-5555-5555-555555555555 CEE-5 CEE unstarted "$AGENT_ID" 2026-05-01T00:00:00Z)"
+  "$(issue_node 11111111-1111-1111-1111-111111111111 CEE-1 CEE Todo "$OTHER_ID" 2026-01-01T00:00:00Z)" \
+  "$(issue_node 22222222-2222-2222-2222-222222222222 CEE-2 CEE 'In Progress' "$AGENT_ID" 2026-01-02T00:00:00Z started)" \
+  "$(issue_node 33333333-3333-3333-3333-333333333333 CEE-3 CEE Done "$AGENT_ID" 2026-01-03T00:00:00Z completed)" \
+  "$(issue_node 44444444-4444-4444-4444-444444444444 CEE-4 CEE Todo "$AGENT_ID" 2026-06-01T00:00:00Z)" \
+  "$(issue_node 55555555-5555-5555-5555-555555555555 CEE-5 CEE Todo "$AGENT_ID" 2026-05-01T00:00:00Z)"
 out=$(poll "$H" "$FILTER")
 assert_contains "$(doc_field "$out" identifier)" CEE-5 "the oldest matching issue is picked up first"
 assert_not_contains "$out" CEE-1 "an issue assigned to someone else is never picked up"
@@ -170,27 +175,46 @@ assert_not_contains "$out" CEE-2 "an issue already in progress is never picked u
 assert_not_contains "$out" CEE-3 "a completed issue is never picked up"
 pass "a wrong owner, a started status, and a completed status are all ignored"
 
-# --- the status TYPE is what matches, not the column's name ------------------
-H="$TMP_ROOT/h-renamed"; new_home "$H"
-RENAMED="$TMP_ROOT/issues-renamed.json"
-# A renamed To Do column keeps type unstarted, so the trigger must still fire.
-issues_response "$RENAMED" \
-  "$(issue_node 66666666-6666-6666-6666-666666666666 CEE-6 CEE unstarted "$AGENT_ID" 2026-02-01T00:00:00Z)"
-out=$(poll "$H" "$RENAMED")
-assert_contains "$(doc_field "$out" status)" issue "a renamed To Do column still triggers on its unstarted type"
-# A column named "To Do" that is not of type unstarted must NOT match.
-TRIAGE="$TMP_ROOT/issues-triage.json"
-issues_response "$TRIAGE" \
-  "$(issue_node 77777777-7777-7777-7777-777777777777 CEE-7 CEE triage "$AGENT_ID" 2026-02-01T00:00:00Z)"
-out=$(poll "$H" "$TRIAGE" --once)
-assert_contains "$(doc_field "$out" status)" empty "a status outside the unstarted type is not a pickup"
-pass "the queue matches on the workflow status type, not a column name"
+# --- the configured queue status NAME is the whole trigger -------------------
+# This board has more than one unstarted-type status. Only the one named by
+# LINEAR_QUEUE_STATUS may start a build; Shaping is unstarted too and must never
+# trigger one.
+H="$TMP_ROOT/h-status"; new_home "$H"
+SHAPING="$TMP_ROOT/issues-shaping.json"
+issues_response "$SHAPING" \
+  "$(issue_node 66666666-6666-6666-6666-666666666666 CEE-6 CEE Shaping "$AGENT_ID" 2026-02-01T00:00:00Z unstarted)"
+out=$(poll "$H" "$SHAPING" --once)
+assert_contains "$(doc_field "$out" status)" empty \
+  "an unstarted-type status that is not the queue status is not a pickup"
+assert_not_contains "$out" CEE-6 "a Shaping issue is never picked up"
+# The default queue status is Todo, and it triggers.
+out=$(poll "$H" "$MATCH")
+assert_contains "$(doc_field "$out" status)" issue "the default Todo queue status triggers"
+
+# The matched name is configuration: point it at Shaping and Shaping is what
+# triggers, while the Todo issue that used to trigger no longer does.
+H="$TMP_ROOT/h-status-config"; new_home "$H" 'LINEAR_QUEUE_STATUS=Shaping'
+: > "$FM_LINEAR_TEST_REQUEST_LOG"
+out=$(poll "$H" "$SHAPING")
+assert_contains "$(doc_field "$out" status)" issue "the configured queue status name is what triggers"
+assert_contains "$(doc_field "$out" identifier)" CEE-6 "the issue in the configured queue status is picked up"
+# shellcheck disable=SC2016 # $s is the GraphQL variable the query binds, not a shell expansion.
+assert_grep 'state: { name: { eq: $s } }' "$FM_LINEAR_TEST_REQUEST_LOG" \
+  "the server-side filter matches on the status name"
+assert_grep '"s": "Shaping"' "$FM_LINEAR_TEST_REQUEST_LOG" \
+  "the configured status name is bound as a variable, never interpolated"
+assert_no_grep 'unstarted' "$FM_LINEAR_TEST_REQUEST_LOG" \
+  "the trigger no longer filters on the status type"
+out=$(poll "$H" "$MATCH" --once)
+assert_contains "$(doc_field "$out" status)" empty \
+  "an issue in Todo is not a pickup once Shaping is the configured queue status"
+pass "only the configured queue status name triggers, and it is configuration"
 
 # --- an unmapped team is reported, never guessed -----------------------------
 H="$TMP_ROOT/h-unmapped"; new_home "$H"
 UNMAPPED="$TMP_ROOT/issues-unmapped.json"
 issues_response "$UNMAPPED" \
-  "$(issue_node 88888888-8888-8888-8888-888888888888 OPS-9 OPS unstarted "$AGENT_ID" 2026-03-01T00:00:00Z)"
+  "$(issue_node 88888888-8888-8888-8888-888888888888 OPS-9 OPS Todo "$AGENT_ID" 2026-03-01T00:00:00Z)"
 out=$(poll "$H" "$UNMAPPED")
 assert_contains "$(doc_field "$out" status)" issue "an unmapped team still produces a pickup"
 assert_contains "$(doc_field "$out" project)" unmapped "an unmapped team resolves to no project"
@@ -207,7 +231,7 @@ wait_pid=$!
 sleep 2
 [ -s "$WAIT_OUT" ] && fail "the poller must keep waiting while nothing is queued"
 issues_response "$WAIT" \
-  "$(issue_node 99999999-aaaa-bbbb-cccc-dddddddddddd LAY-1 LAY unstarted "$AGENT_ID" 2026-04-01T00:00:00Z)"
+  "$(issue_node 99999999-aaaa-bbbb-cccc-dddddddddddd LAY-1 LAY Todo "$AGENT_ID" 2026-04-01T00:00:00Z)"
 wait "$wait_pid" || fail "the poller did not exit 0 once work appeared"
 out=$(cat "$WAIT_OUT")
 assert_contains "$(doc_field "$out" identifier)" LAY-1 "the poller reports the issue that appeared while it waited"
@@ -269,6 +293,20 @@ assert_contains "$(doc_field "$out" status)" config-error "an unresolvable ident
 assert_contains "$out" "no Linear user matches" "the refusal says the identity matched no user"
 pass "an agent identity that matches no Linear user refuses instead of polling"
 
+# --- an ambiguous identity is refused, never bound to an arbitrary user -------
+# A display name can be shared by two workspace members. Picking one would hand
+# firstmate a human teammate's queued work and dispatch it.
+USERS_MANY="$TMP_ROOT/users-many.json"
+printf '200\n{"data":{"users":{"nodes":[{"id":"%s"},{"id":"%s"}]}}}\n' "$AGENT_ID" "$OTHER_ID" > "$USERS_MANY"
+H="$TMP_ROOT/h-ambiguous"; new_home "$H" 'LINEAR_AGENT_IDENTITY=Firstmate'
+out=$(FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_USERS="$USERS_MANY" \
+  FM_LINEAR_TEST_ISSUES="$MATCH" "$ROOT/bin/fm-linear-poll.sh" 2>/dev/null); rc=$?
+[ "$rc" -ne 0 ] || fail "an ambiguous agent identity must not exit 0"
+assert_contains "$(doc_field "$out" status)" config-error "an ambiguous identity is a configuration problem"
+assert_contains "$out" "more than one Linear user" "the refusal says the identity is ambiguous"
+[ -z "$(doc_field "$out" identifier)" ] || fail "an ambiguous identity must never produce a pickup"
+pass "an agent identity matching more than one Linear user refuses instead of guessing"
+
 # --- a rejected credential ends the poll and never echoes the key ------------
 # The identity is an email here so the credential is exercised on the identity
 # lookup; a configured identity that is already a user id skips that call.
@@ -307,7 +345,7 @@ pass "remote text cannot forge a field of the result document"
 # --- an unusable identity field is refused rather than acted on --------------
 H="$TMP_ROOT/h-invalid"; new_home "$H"
 INVALID="$TMP_ROOT/issues-invalid.json"
-printf '200\n{"data":{"issues":{"nodes":[{"id":"not-a-uuid","identifier":"CEE-8","url":"https://linear.app/a/issue/CEE-8","createdAt":"2026-01-01T00:00:00Z","team":{"key":"CEE"},"state":{"type":"unstarted"},"actor":{"id":"%s"}}]}}}\n' "$AGENT_ID" > "$INVALID"
+printf '200\n{"data":{"issues":{"nodes":[{"id":"not-a-uuid","identifier":"CEE-8","url":"https://linear.app/a/issue/CEE-8","createdAt":"2026-01-01T00:00:00Z","team":{"key":"CEE"},"state":{"name":"Todo"},"actor":{"id":"%s"}}]}}}\n' "$AGENT_ID" > "$INVALID"
 out=$(poll "$H" "$INVALID" 2>/dev/null); rc=$?
 [ "$rc" -ne 0 ] || fail "an unusable issue id must not be reported as a clean pickup"
 assert_contains "$(doc_field "$out" status)" invalid "an unusable identity field is reported as invalid"
@@ -460,7 +498,7 @@ chmod +x "$WRITE_STUB"
 STATES="$TMP_ROOT/client-states.json"
 cat > "$STATES" <<'EOF'
 200
-{"data":{"workflowStates":{"nodes":[{"id":"s1","name":"Todo","type":"unstarted"},{"id":"s2","name":"In Progress","type":"started"},{"id":"s3","name":"Shipping","type":"started"}]}}}
+{"data":{"workflowStates":{"nodes":[{"id":"s1","name":"Todo","type":"unstarted"},{"id":"s2","name":"In Progress","type":"started"},{"id":"s3","name":"Shipping","type":"started"},{"id":"s4","name":"Shaping","type":"unstarted"},{"id":"s5","name":"Triage","type":"triage"}]}}}
 EOF
 export FM_LINEAR_TEST_WRITE_LOG="$TMP_ROOT/writes.log"
 : > "$FM_LINEAR_TEST_WRITE_LOG"
@@ -490,6 +528,67 @@ fi
 assert_grep 'Awaiting Review' "$TMP_ROOT/missing-state.err" "the refusal names the state that is missing"
 assert_grep 'available states' "$TMP_ROOT/missing-state.err" "the refusal lists what the team really has"
 pass "the client claims, comments on, and moves an issue, and refuses an unknown state name"
+
+# --- a claim that would not leave the queue is refused, not reported as done --
+# The poll matches the queue status, so an In Progress slot pointing back at
+# that same status would claim nothing: the next poll would return the same
+# issue and it would be dispatched twice.
+H_STUCK="$TMP_ROOT/h-stuck-claim"
+new_home "$H_STUCK" 'LINEAR_QUEUE_STATUS=Todo' 'LINEAR_STATE_IN_PROGRESS=todo'
+: > "$FM_LINEAR_TEST_WRITE_LOG"
+if FM_HOME="$H_STUCK" FM_LINEAR_GRAPHQL_CMD="$WRITE_STUB" FM_LINEAR_TEST_ISSUES="$CLIENT_ISSUE" \
+  FM_LINEAR_TEST_STATES="$STATES" "$ROOT/bin/fm-linear.sh" move CEE-42 in-progress \
+  >/dev/null 2>"$TMP_ROOT/stuck-claim.err"; then
+  fail "a claim that leaves the issue in the queue status must be refused"
+fi
+assert_grep 'would leave it in the queue status' "$TMP_ROOT/stuck-claim.err" \
+  "the refusal says the claim would not take the issue off the queue"
+assert_grep 'available states' "$TMP_ROOT/stuck-claim.err" "the refusal lists what the team really has"
+assert_no_grep 'issueUpdate' "$FM_LINEAR_TEST_WRITE_LOG" "the refused claim changes nothing on the board"
+# The same slot pointed at a status the queue does not match still works.
+: > "$FM_LINEAR_TEST_WRITE_LOG"
+out=$(write_client move CEE-42 in-progress)
+assert_contains "$out" "moved: CEE-42 -> In Progress" "a claim that does leave the queue still succeeds"
+pass "a claim that would leave the issue in the queue status is refused before any write"
+
+# --- a write-back slot with no configured status is comment-only -------------
+# This board has no Blocked column, so LINEAR_STATE_BLOCKED ships unset and the
+# failure milestone is a comment. Moving it somewhere approximate is worse than
+# not moving it.
+: > "$FM_LINEAR_TEST_WRITE_LOG"
+if write_client move CEE-42 blocked >/dev/null 2>"$TMP_ROOT/blocked-slot.err"; then
+  fail "moving to an unconfigured slot must be refused"
+fi
+assert_grep 'LINEAR_STATE_BLOCKED' "$TMP_ROOT/blocked-slot.err" \
+  "the refusal names the setting that would configure the slot"
+assert_no_grep 'issueUpdate' "$FM_LINEAR_TEST_WRITE_LOG" "an unconfigured slot changes nothing on the board"
+out=$(printf 'the build failed: exit 1\n' | write_client comment CEE-42)
+assert_contains "$out" "commented: CEE-42" "the failure is still reported as a comment"
+out=$(write_client check)
+assert_contains "$out" "state_blocked: (unset: comment only)" "check says the blocked slot is comment-only"
+assert_contains "$out" "queue_status: Todo" "check reports the resolved queue status"
+assert_contains "$out" "state_triage: Triage" "check reports the resolved triage status"
+pass "an unconfigured write-back slot comments instead of moving the issue"
+
+# --- the unroutable-team path comments, unassigns, and moves to Triage -------
+: > "$FM_LINEAR_TEST_WRITE_LOG"
+out=$(printf 'team OPS has no LINEAR_TEAM_MAP entry\n' | write_client comment CEE-42)
+assert_contains "$out" "commented: CEE-42" "the unroutable path comments once"
+out=$(write_client unassign CEE-42)
+assert_contains "$out" "unassigned: CEE-42 (assignee cleared)" "the unroutable path clears the queue field"
+assert_grep 'assigneeId: null' "$FM_LINEAR_TEST_WRITE_LOG" "unassign clears the configured queue field"
+out=$(write_client move CEE-42 triage)
+assert_contains "$out" "moved: CEE-42 -> Triage" "the unroutable path moves the issue to Triage"
+assert_grep 's5' "$FM_LINEAR_TEST_WRITE_LOG" "the Triage move binds that team's Triage state id"
+# With delegate as the queue field it is the delegate that is cleared, so the
+# issue leaves the queue on the same half of the condition the poll matches.
+H_DELEGATE="$TMP_ROOT/h-unassign-delegate"; new_home "$H_DELEGATE" 'LINEAR_QUEUE_FIELD=delegate'
+: > "$FM_LINEAR_TEST_WRITE_LOG"
+out=$(FM_HOME="$H_DELEGATE" FM_LINEAR_GRAPHQL_CMD="$WRITE_STUB" FM_LINEAR_TEST_ISSUES="$CLIENT_ISSUE" \
+  FM_LINEAR_TEST_STATES="$STATES" "$ROOT/bin/fm-linear.sh" unassign CEE-42)
+assert_contains "$out" "(delegate cleared)" "unassign follows the configured queue field"
+assert_grep 'delegateId: null' "$FM_LINEAR_TEST_WRITE_LOG" "the delegate field is what is cleared"
+pass "the unroutable-team path comments, unassigns, and moves the issue to Triage"
 
 # --- nothing in this feature can merge anything ------------------------------
 H="$TMP_ROOT/h-noremerge"; new_home "$H"

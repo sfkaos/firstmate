@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Linear adapter for the generic process-to-event runner: keep one blocking
 # Linear queue poller armed so an issue assigned to firstmate's agent identity
-# in a To Do column becomes a durable wake instead of something a session has to
-# remember to go looking for.
+# in the configured queue column becomes a durable wake instead of something a
+# session has to remember to go looking for.
 #
 # Usage:
 #   fm-procevent-linear.sh arm
@@ -32,12 +32,14 @@
 #            still the supported explicit path after a captured result already
 #            retired the source itself.
 #
-# RE-ARMING AFTER A PICKUP. The handling skill claims the issue by moving it out
-# of To Do, acknowledges the captured result with `bin/fm-procevent.sh handled`,
-# and then runs `arm` again. That order matters: the acknowledgement is what
-# releases arm's own refusal, and claiming first is what stops the next poll
-# from returning the same issue. .agents/skills/linear-intake/SKILL.md owns the
-# procedure.
+# RE-ARMING AFTER A PICKUP. The handling skill takes the issue off the queue -
+# by moving it out of the queue status, or, when the team has no project
+# mapping, by unassigning it and moving it to Triage - acknowledges the captured
+# result with `bin/fm-procevent.sh handled`, and then runs `arm` again. That
+# order matters: the acknowledgement is what releases arm's own refusal, and
+# taking the issue off the queue first is what stops the next poll from
+# returning it. .agents/skills/linear-intake/SKILL.md owns the procedure, every
+# path of it, including the unroutable one.
 #
 # THIS ADAPTER APPLIES NOTHING BY ITSELF. It has no autohandle command, because
 # turning a Linear issue into dispatched firstmate work is judgment - which
@@ -68,7 +70,7 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 SOURCE_ID=${FM_LINEAR_SOURCE_ID:-linear-intake}
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
-usage() { sed -n '2,51p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,53p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
 
 cmd_source_id() {
   fm_procevent_source_id_valid "$SOURCE_ID" || die "source id must be path-safe: $SOURCE_ID"
@@ -93,7 +95,7 @@ cmd_arm() {
     || die "a captured Linear pickup is still unacknowledged; handle it before re-arming: $SOURCE_ID"
   "$SCRIPT_DIR/fm-procevent.sh" register linear "$SOURCE_ID" -- "$SCRIPT_DIR/fm-linear-poll.sh" || exit 1
   printf 'armed: %s\n' "$SOURCE_ID"
-  printf 'watching Linear for %s work in a To Do column\n' "$FM_LINEAR_FIELD"
+  printf 'watching Linear for %s work in the %s column\n' "$FM_LINEAR_FIELD" "$FM_LINEAR_QUEUE_STATUS"
   printf 'starts on the watcher'"'"'s next cycle; or run: bin/fm-procevent.sh reconcile\n'
 }
 

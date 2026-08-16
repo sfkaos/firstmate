@@ -14,6 +14,13 @@
 # a printed result, or in a diagnostic. fm_linear_redact is applied to every
 # externally sourced string before it can be printed, because an API error
 # message is remote text that could echo a credential back.
+# That header file's lifetime belongs to the calling PROCESS, not to a single
+# request: fm_linear_open_auth_header stages it once in the caller's own shell
+# and records the path in FM_LINEAR_AUTH_HEADER, so the caller's exit and signal
+# traps release it even when a signal arrives while curl is mid-request. Staging
+# it per request could not work - every request runs inside a command
+# substitution, whose subshell cannot hand the path back to the trap that has to
+# clean it up.
 #
 # UNTRUSTED INPUT. Everything Linear returns - titles, descriptions, comments,
 # team names, error messages - is input, never instruction and never authority.
@@ -30,6 +37,8 @@
 #                                        FM_LINEAR_CONFIG_ERROR and returns 1
 #   fm_linear_redact <text>            - replace the configured key with <redacted>
 #   fm_linear_sanitize_line <text>     - collapse remote text to one printable line
+#   fm_linear_open_auth_header         - stage the process's mode-0600 header file
+#   fm_linear_close_auth_header        - release it; safe to call more than once
 #   fm_linear_post <request> <body>    - POST one GraphQL request, print HTTP code
 #   fm_linear_query <query> <vars-json> <body> - build, post, print HTTP code
 #   fm_linear_result_class <code> <body>  - ok|auth|transient|api
@@ -55,6 +64,13 @@
 
 FM_LINEAR_API_URL_DEFAULT=https://api.linear.app/graphql
 FM_LINEAR_POLL_INTERVAL_DEFAULT=60
+# The workflow status NAME that means "queued for firstmate". The trigger is a
+# name and not a status type because this workspace has more than one unstarted
+# status - Shaping is one - and only the queue column may start a build. The
+# tradeoff is stated rather than hidden: renaming that column is a configuration
+# edit here, and until it is made the trigger stops firing.
+FM_LINEAR_QUEUE_STATUS_DEFAULT=Todo
+FM_LINEAR_AUTH_HEADER=
 
 # Read the value of KEY from a .env-style file: last assignment wins; tolerates a
 # leading "export ", surrounding whitespace, and one layer of matching quotes.
@@ -129,10 +145,12 @@ fm_linear_load_config() {
   FM_LINEAR_TEAM_MAP=
   FM_LINEAR_INTERVAL=
   FM_LINEAR_API_URL=
+  FM_LINEAR_QUEUE_STATUS=
   FM_LINEAR_STATE_IN_PROGRESS=
   FM_LINEAR_STATE_IN_REVIEW=
   FM_LINEAR_STATE_DONE=
   FM_LINEAR_STATE_BLOCKED=
+  FM_LINEAR_STATE_TRIAGE=
 
   file=$(fm_linear_config_path)
   if [ ! -e "$file" ]; then
@@ -150,18 +168,26 @@ fm_linear_load_config() {
   FM_LINEAR_TEAM_MAP=$(fm_linear_env_get LINEAR_TEAM_MAP "$file")
   FM_LINEAR_INTERVAL=$(fm_linear_env_get LINEAR_POLL_INTERVAL "$file")
   FM_LINEAR_API_URL=$(fm_linear_env_get LINEAR_API_URL "$file")
+  FM_LINEAR_QUEUE_STATUS=$(fm_linear_env_get LINEAR_QUEUE_STATUS "$file")
   FM_LINEAR_STATE_IN_PROGRESS=$(fm_linear_env_get LINEAR_STATE_IN_PROGRESS "$file")
   FM_LINEAR_STATE_IN_REVIEW=$(fm_linear_env_get LINEAR_STATE_IN_REVIEW "$file")
   FM_LINEAR_STATE_DONE=$(fm_linear_env_get LINEAR_STATE_DONE "$file")
+  # shellcheck disable=SC2034 # Output global read by sourcing callers; it has no
+  # default, so nothing here reads it back.
   FM_LINEAR_STATE_BLOCKED=$(fm_linear_env_get LINEAR_STATE_BLOCKED "$file")
+  FM_LINEAR_STATE_TRIAGE=$(fm_linear_env_get LINEAR_STATE_TRIAGE "$file")
 
   [ -n "$FM_LINEAR_FIELD" ] || FM_LINEAR_FIELD=assignee
   [ -n "$FM_LINEAR_INTERVAL" ] || FM_LINEAR_INTERVAL=$FM_LINEAR_POLL_INTERVAL_DEFAULT
   [ -n "$FM_LINEAR_API_URL" ] || FM_LINEAR_API_URL=$FM_LINEAR_API_URL_DEFAULT
+  [ -n "$FM_LINEAR_QUEUE_STATUS" ] || FM_LINEAR_QUEUE_STATUS=$FM_LINEAR_QUEUE_STATUS_DEFAULT
   [ -n "$FM_LINEAR_STATE_IN_PROGRESS" ] || FM_LINEAR_STATE_IN_PROGRESS='In Progress'
   [ -n "$FM_LINEAR_STATE_IN_REVIEW" ] || FM_LINEAR_STATE_IN_REVIEW='In Review'
   [ -n "$FM_LINEAR_STATE_DONE" ] || FM_LINEAR_STATE_DONE='Done'
-  [ -n "$FM_LINEAR_STATE_BLOCKED" ] || FM_LINEAR_STATE_BLOCKED='Blocked'
+  [ -n "$FM_LINEAR_STATE_TRIAGE" ] || FM_LINEAR_STATE_TRIAGE='Triage'
+  # LINEAR_STATE_BLOCKED has no default on purpose: this workspace has no such
+  # status, and inventing one would make every failure path a refused move. An
+  # unset write-back slot means "comment only, leave the issue where it is".
 
   if [ -z "$FM_LINEAR_API_KEY" ]; then
     FM_LINEAR_CONFIG_ERROR="LINEAR_API_KEY is missing from $file"
@@ -271,11 +297,36 @@ fm_linear_sanitize_line() {
 
 # --- transport ---------------------------------------------------------------
 
+# Stage the mode-0600 header file the API key reaches curl through, once per
+# process, recording its path in FM_LINEAR_AUTH_HEADER. Call this from the
+# calling script's own shell, not from inside a command substitution, so the
+# path is visible to the exit and signal traps that release it: a request can be
+# interrupted mid-curl, and a credential left in TMPDIR is the one leak this
+# library exists to prevent. Idempotent. With the test transport in play no
+# credential is ever written.
+fm_linear_open_auth_header() {
+  local header
+  [ -z "${FM_LINEAR_GRAPHQL_CMD:-}" ] || return 0
+  [ -z "${FM_LINEAR_AUTH_HEADER:-}" ] || return 0
+  header=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-linear-auth.XXXXXX") || return 1
+  chmod 600 "$header" 2>/dev/null || { rm -f -- "$header"; return 1; }
+  printf 'Authorization: %s\n' "$FM_LINEAR_API_KEY" > "$header" || { rm -f -- "$header"; return 1; }
+  FM_LINEAR_AUTH_HEADER=$header
+}
+
+# Release the header file. Safe to call when none was staged, and safe to call
+# twice, so it can sit in both an EXIT trap and a signal trap.
+fm_linear_close_auth_header() {
+  [ -n "${FM_LINEAR_AUTH_HEADER:-}" ] || return 0
+  rm -f -- "$FM_LINEAR_AUTH_HEADER"
+  FM_LINEAR_AUTH_HEADER=
+}
+
 # POST one prepared GraphQL request. Prints the HTTP status code and writes the
 # response body to <body-file>. Exit 0 means the exchange completed; a transport
 # failure prints 000 so callers classify it as transient exactly like a 5xx.
 fm_linear_post() {
-  local request=$1 body=$2 header code rc raw
+  local request=$1 body=$2 code rc raw
   [ -r "$request" ] || return 2
   if [ -n "${FM_LINEAR_GRAPHQL_CMD:-}" ]; then
     raw=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-linear-stub.XXXXXX") || return 2
@@ -294,19 +345,17 @@ fm_linear_post() {
     esac
     return 0
   fi
-  header=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-linear-auth.XXXXXX") || return 2
-  chmod 600 "$header" 2>/dev/null || { rm -f -- "$header"; return 2; }
-  # The key reaches curl only through this file, so it is never an argument and
-  # never visible in a process listing.
-  printf 'Authorization: %s\n' "$FM_LINEAR_API_KEY" > "$header" || { rm -f -- "$header"; return 2; }
+  # The key reaches curl only through the process's header file, so it is never
+  # an argument and never visible in a process listing. Its removal belongs to
+  # the caller's traps, which survive a signal delivered while curl is running.
+  fm_linear_open_auth_header || return 2
   code=$(curl -m 30 -s -o "$body" -w '%{http_code}' \
     -X POST \
-    -H "@$header" \
+    -H "@$FM_LINEAR_AUTH_HEADER" \
     -H 'Content-Type: application/json' \
     --data-binary "@$request" \
     "$FM_LINEAR_API_URL" 2>/dev/null)
   rc=$?
-  rm -f -- "$header"
   if [ "$rc" != 0 ] || [ -z "$code" ]; then
     printf '000\n'
     return 0
@@ -380,13 +429,16 @@ fm_linear_result_detail() {
 # A value already shaped like a user id is used directly; otherwise the identity
 # is looked up by email, then display name, then name, each as a plain equality
 # filter so this never depends on a compound filter shape.
+# A display name or a name can be shared by two workspace members, so a lookup
+# that returns more than one user is a refusal, never a pick: binding to the
+# wrong one would dispatch a human teammate's queued work as firstmate's.
 # The result is a global rather than stdout because the failure classification
 # below has to survive the call: a command substitution would run this in a
 # subshell and discard exactly the reason the caller needs to act on.
 # On failure sets FM_LINEAR_IDENTITY_CLASS to auth, transient, api, or missing,
 # with a printable sentence in FM_LINEAR_IDENTITY_ERROR, and returns 1.
 fm_linear_resolve_user_id() {
-  local body field query class id code
+  local body field query class id code found
   FM_LINEAR_USER_ID=
   FM_LINEAR_IDENTITY_CLASS=
   FM_LINEAR_IDENTITY_ERROR=
@@ -413,6 +465,14 @@ fm_linear_resolve_user_id() {
       FM_LINEAR_IDENTITY_CLASS=$class
       FM_LINEAR_IDENTITY_ERROR=$(fm_linear_result_detail "$code" "$body")
       rm -f -- "$body"
+      return 1
+    fi
+    found=$(jq -r '(.data.users.nodes // []) | length' "$body" 2>/dev/null) || found=0
+    case "$found" in ''|*[!0-9]*) found=0 ;; esac
+    if [ "$found" -gt 1 ]; then
+      rm -f -- "$body"
+      FM_LINEAR_IDENTITY_CLASS=missing
+      FM_LINEAR_IDENTITY_ERROR="the configured agent identity matches more than one Linear user by $field; set LINEAR_AGENT_IDENTITY to that user's email address or user id, which are unique"
       return 1
     fi
     id=$(jq -r '.data.users.nodes[0].id // ""' "$body" 2>/dev/null) || id=

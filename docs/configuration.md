@@ -445,7 +445,9 @@ See [verification/public-followup.md](verification/public-followup.md) for the c
 ## Linear intake (config/linear.env)
 
 Linear intake lets a captain queue work from a Linear board instead of a chat message.
-An issue whose configured queue field holds firstmate's Linear agent identity, and whose workflow status is of type `unstarted` (what Linear calls a To Do column), wakes firstmate, which picks the work up and dispatches it exactly like any other task.
+An issue whose configured queue field holds firstmate's Linear agent identity, and whose workflow status is exactly the configured queue status (`LINEAR_QUEUE_STATUS`, `Todo` by default), wakes firstmate, which picks the work up and dispatches it exactly like any other task.
+The trigger is that one status name rather than Linear's `unstarted` status type, because a board can have several unstarted statuses - a `Shaping` column is one - and only the queue column may start a build.
+The tradeoff is stated rather than hidden: renaming the queue column requires editing `LINEAR_QUEUE_STATUS`, and until that edit is made the trigger stops firing instead of firing on the wrong column.
 It is off unless the firstmate home has a complete `config/linear.env`; `config/` is gitignored as a whole, so that file is captain-private by construction.
 [examples/linear.env](examples/linear.env) is the copyable starting point, and `.agents/skills/linear-intake/SKILL.md` owns what firstmate does on a pickup.
 
@@ -458,20 +460,25 @@ To turn it on:
 1. Create a Linear personal API key at Linear > Settings > Security & access > Personal API keys, and put it in `config/linear.env` as `LINEAR_API_KEY`.
 2. Decide which Linear identity queued work is assigned to - a dedicated user for firstmate, or a native Linear agent - and put its email, display name, or user id in `LINEAR_AGENT_IDENTITY`. Give that identity access to every team you intend to queue work from.
 3. Map each Linear team key to the registered project in `data/projects.md` that its work belongs to, as `LINEAR_TEAM_MAP=<TEAM_KEY>=<project>` pairs separated by commas. An issue on an unlisted team is reported as unmapped and never guessed at.
-4. Confirm the configuration with `bin/fm-linear.sh check`, which prints what it resolved with the API key redacted.
-5. Arm it with `bin/fm-procevent-linear.sh arm`. It starts on the watcher's next cycle.
+4. Check what your board actually calls its queue column with `bin/fm-linear.sh states <any issue identifier>`, and set `LINEAR_QUEUE_STATUS` to that exact name if it is not `Todo`. The same listing is what the write-back status names have to match.
+5. Confirm the configuration with `bin/fm-linear.sh check`, which prints what it resolved with the API key redacted.
+6. Arm it with `bin/fm-procevent-linear.sh arm`. It starts on the watcher's next cycle.
 
 Only one home arms Linear intake, because two armed homes would race for the same issue and the board cannot tell them apart.
 `bin/fm-procevent-linear.sh retire` stops watching.
 
 Polling is deliberate rather than a webhook: firstmate runs on a laptop with no public HTTPS endpoint, so a webhook fired while the machine is asleep is lost for good, while a poll picks the same work up on wake.
 The poller is a plain GraphQL client with no MCP connector, because it runs as a supervised background child outside any model turn.
-Linear's board is the only queue state: the match requires a To Do status, and firstmate claims a pickup by moving the issue to In Progress, so the issue leaves the queue by the same act that claims it and there is no local seen-issues record to drift.
+Linear's board is the only queue state: the match requires the queue status, and firstmate claims a pickup by moving the issue to In Progress, so the issue leaves the queue by the same act that claims it and there is no local seen-issues record to drift.
+`bin/fm-linear.sh move <identifier> in-progress` refuses when the state it resolves to is the queue status itself, so a configuration that would claim an issue without taking it off the queue is a loud refusal rather than the same work dispatched twice.
+An issue on a team with no `LINEAR_TEAM_MAP` entry is handed back rather than guessed at: firstmate comments once explaining that the team needs a mapping, unassigns itself, and moves the issue to `LINEAR_STATE_TRIAGE`, which takes it out of the queue filter on both halves at once so nothing loops.
 
 `LINEAR_QUEUE_FIELD` selects which issue field has to hold the identity, `assignee` (the default) or `delegate` (Linear's field for a native agent); it is a closed set, so an unrecognized value is refused rather than passed through to the API.
+`LINEAR_QUEUE_STATUS` (default `Todo`) is the workflow status name that queues work, matched exactly on both the server filter and a second client-side check.
 `LINEAR_POLL_INTERVAL` (default 60) is the wait between checks while nothing is queued.
-`LINEAR_STATE_IN_PROGRESS`, `LINEAR_STATE_IN_REVIEW`, `LINEAR_STATE_DONE`, and `LINEAR_STATE_BLOCKED` name the workspace states firstmate moves an issue to at each milestone, defaulting to `In Progress`, `In Review`, `Done`, and `Blocked`; `bin/fm-linear.sh states <identifier>` lists what a team actually has when one of those names is wrong.
-Those names are write-back only - the trigger matches the `unstarted` status TYPE, so renaming a To Do column cannot silently break it.
+`LINEAR_STATE_IN_PROGRESS`, `LINEAR_STATE_IN_REVIEW`, `LINEAR_STATE_DONE`, `LINEAR_STATE_TRIAGE`, and `LINEAR_STATE_BLOCKED` name the workspace states firstmate moves an issue to at each milestone, defaulting to `In Progress`, `In Review`, `Done`, and `Triage`; `bin/fm-linear.sh states <identifier>` lists what a team actually has when one of those names is wrong.
+`LINEAR_STATE_BLOCKED` has no default, because a board without a Blocked column is ordinary: a slot with no configured status name means that milestone is comment-only, so firstmate posts the real error and leaves the issue where it is rather than moving it somewhere approximate.
+Those names are write-back only; `LINEAR_QUEUE_STATUS` alone decides what triggers.
 `LINEAR_API_URL` (default `https://api.linear.app/graphql`) exists for a proxy or a test double.
 
 The API key is read inside the poller and reaches the API only through a private mode-`0600` header file, so it never appears in a command line, a process listing, a captured result, or a diagnostic; an error message that echoes it back is redacted before anything prints it.
