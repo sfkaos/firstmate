@@ -27,9 +27,11 @@
 #            poll interval. That check belongs here, where an operator is
 #            present, and never on the poll path. The runner starts the poller on
 #            the watcher's next cycle; arm never blocks on the queue itself.
-# finish     End one captured pickup. ALWAYS acknowledges it, and re-arms only
-#            on --claimed. --failed <reason> is for a pickup whose Linear
-#            write-back did not take, and it deliberately leaves intake
+# finish     End one captured result of ANY class. ALWAYS acknowledges it, and
+#            re-arms only on --claimed. --failed <reason> is for a result whose
+#            pickup did not leave the queue - a write-back that did not take, and
+#            equally a credential, configuration, or API failure where there was
+#            never an issue to pick up - and it deliberately leaves intake
 #            disarmed. This is the only completion path the handling skill uses;
 #            see WHY FINISH EXISTS below.
 # classify   Print the outcome class a handler should act on: issue, empty,
@@ -46,20 +48,30 @@
 #            still the supported explicit path after a captured result already
 #            retired the source itself.
 #
-# WHY FINISH EXISTS. Re-arming is only safe once the issue has actually left the
+# WHY FINISH EXISTS. Re-arming is only safe once whatever the poller reported
+# can no longer come straight back. For a pickup that means the issue left the
 # queue - moved out of the queue status by a claim, or unassigned and parked by
 # the unroutable path. When a write-back does not take, the issue is still
 # assigned and still queued, so re-arming hands the poller the same issue again
 # within one poll interval: a wake, a failure, and another wake, unattended, for
-# as long as nobody is watching. Acknowledging is still required on that path,
-# because an unacknowledged pickup re-announces on every watcher cycle instead.
+# as long as nobody is watching.
+#
+# The same is true, and faster, of a result that was never a pickup at all. A
+# rejected credential or a broken configuration re-arms into a poller that fails
+# on the identity lookup immediately, so the loop runs at watcher-cycle cadence
+# rather than poll-interval cadence; an unusable issue stays queued and every new
+# generation refuses on it again. Those classes are --failed for the same reason
+# a stuck write-back is: nothing about the world changed, so watching again just
+# reproduces the failure. Acknowledging is still required on every one of them,
+# because an unacknowledged result re-announces on every watcher cycle instead.
 #
 # So the two halves are one command rather than two the caller sequences. finish
-# always acknowledges and arms only on --claimed, which makes "re-armed after a
-# write-back that failed" unrepresentable rather than merely discouraged - a
-# procedure that gets it wrong cannot express the wrong thing, and a path added
-# later inherits the rule for free. .agents/skills/linear-intake/SKILL.md owns
-# which outcome each of its paths reports; this file owns what each one does.
+# always acknowledges and arms only on --claimed, which makes "re-armed on a
+# result that will just come back" unrepresentable rather than merely
+# discouraged - a procedure that gets it wrong cannot express the wrong thing,
+# and a class or path added later inherits the rule for free.
+# .agents/skills/linear-intake/SKILL.md owns which outcome each result class and
+# each of its paths reports; this file owns what each one does.
 #
 # THIS ADAPTER APPLIES NOTHING BY ITSELF. It has no autohandle command, because
 # turning a Linear issue into dispatched firstmate work is judgment - which
@@ -90,7 +102,7 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 SOURCE_ID=${FM_LINEAR_SOURCE_ID:-linear-intake}
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
-usage() { sed -n '2,73p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,85p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
 
 # arm reaches Linear, so this process can hold the credential header; releasing
 # it belongs to these traps, exactly as in the poller and the client.
@@ -141,11 +153,11 @@ cmd_arm() {
   printf 'starts on the watcher'"'"'s next cycle; or run: bin/fm-procevent.sh reconcile\n'
 }
 
-# End one captured pickup: acknowledge it, then re-arm only when the caller can
-# say the Linear write-back took. The acknowledgement is unconditional because
-# both outcomes are genuinely handled; the arming is not, because only one of
-# them left the issue off the queue. Nothing here reaches Linear beyond what arm
-# already does.
+# End one captured result: acknowledge it, then re-arm only when the caller can
+# say the pickup left the queue. The acknowledgement is unconditional because
+# every captured result is genuinely handled once it has been read; the arming is
+# not, because only one outcome means watching again will not reproduce what just
+# happened. Nothing here reaches Linear beyond what arm already does.
 cmd_finish() {  # <result-file> --claimed | --failed <reason>
   local file=${1-} outcome=${2-} reason=${3-} sequence
   [ -n "$file" ] && [ -n "$outcome" ] || usage
@@ -155,7 +167,7 @@ cmd_finish() {  # <result-file> --claimed | --failed <reason>
       [ "$#" -eq 2 ] || die "--claimed takes no further argument" ;;
     --failed)
       [ "$#" -eq 3 ] && [ -n "$reason" ] \
-        || die "--failed needs the concrete reason the Linear write-back did not take" ;;
+        || die "--failed needs the concrete reason the pickup did not leave the queue" ;;
     *)
       die "unknown pickup outcome: $outcome (expected --claimed or --failed <reason>)" ;;
   esac
@@ -168,9 +180,9 @@ cmd_finish() {  # <result-file> --claimed | --failed <reason>
   "$SCRIPT_DIR/fm-procevent.sh" handled "$SOURCE_ID" "$sequence" || exit 1
   if [ "$outcome" = --failed ]; then
     printf '%s: not re-armed\n' "$SOURCE_ID"
-    printf 'Linear intake is now disarmed because a write-back did not take: %s\n' \
+    printf 'Linear intake is now disarmed because the pickup did not leave the queue: %s\n' \
       "$(fm_linear_sanitize_line "$reason")"
-    printf 'the issue is likely still assigned and still queued; fix that, then run: bin/fm-procevent-linear.sh arm\n'
+    printf 'watching again would reproduce this; fix the cause, then run: bin/fm-procevent-linear.sh arm\n'
     return 0
   fi
   cmd_arm

@@ -579,12 +579,15 @@ assert_contains "$out" "armed: linear-intake" "the source re-arms once the picku
 adapter "$H" retire >/dev/null
 pass "a pickup becomes a durable wake, retires its source, and re-arms after acknowledgement"
 
-# --- finish is the seam: a failed write-back can never re-arm ----------------
-# Every path through the handling procedure ends at this one command, so this
-# covers the whole class at once rather than one known path at a time: whatever
-# a path did in Linear, it can only report --claimed or --failed, and only
-# --claimed can leave a registration behind. A path added later inherits that.
+# --- finish is the seam: nothing that would just come back can re-arm --------
+# Every captured result ends at this one command, so this covers the whole class
+# at once rather than one known path or one known outcome at a time: whatever
+# the poller reported and whatever a path did in Linear, it can only be
+# --claimed or --failed, and only --claimed can leave a registration behind. A
+# path or a result class added later inherits that.
 capture_pickup() {  # <home> -> prints the captured result file
+  # Whatever the poller reports - a pickup or a refusal - is captured the same
+  # way, so this drives every result class through the same real supervision.
   local home=$1 result='' candidate
   FM_HOME="$home" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_ISSUES="$MATCH" \
     "$ROOT/bin/fm-procevent-linear.sh" arm >/dev/null
@@ -640,6 +643,29 @@ assert_contains "$out" "armed: linear-intake" "a claimed pickup re-arms"
 assert_present "$H/state/procevent/linear-intake.source" "a claimed pickup leaves the source registered"
 adapter "$H" retire >/dev/null
 
+# A result that was never a pickup at all goes through the same seam. A rejected
+# credential re-armed would restart the poller, fail on the same credential in
+# milliseconds, and wake again on every watcher cycle - the fastest loop of the
+# lot - so this class has to reach --failed like any other.
+H="$TMP_ROOT/h-finish-authfail"; new_home "$H" 'LINEAR_AGENT_IDENTITY=agent@example.invalid'
+RESULT=$(FM_LINEAR_TEST_USERS="$USERS_AUTH" capture_pickup "$H")
+[ -n "$RESULT" ] || fail "the supervised poller captured no result for a rejected credential"
+assert_contains "$(adapter "$H" classify "$RESULT")" auth-error \
+  "a rejected credential is captured as an auth-error result"
+out=$(adapter "$H" finish "$RESULT" --failed 'the Linear API key was rejected')
+assert_contains "$out" "handled: linear-intake" "a non-pickup class is acknowledged too"
+assert_contains "$out" "linear-intake: not re-armed" "a rejected credential does not re-arm"
+assert_absent "$H/state/procevent/linear-intake.source" "a rejected credential leaves nothing registered"
+for _ in 1 2 3; do
+  FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_ISSUES="$MATCH" \
+    "$ROOT/bin/fm-procevent.sh" reconcile >/dev/null
+done
+sleep 1
+assert_absent "$H/state/procevent/linear-intake.source" "no watcher cycle re-arms a rejected credential"
+out=$(adapter "$H" arm)
+assert_contains "$out" "armed: linear-intake" "the auth-error result was acknowledged, so a deliberate arm works"
+adapter "$H" retire >/dev/null
+
 # There is no third form, so no path can express "re-arm anyway".
 H="$TMP_ROOT/h-finish-shape"; new_home "$H"
 RESULT=$(capture_pickup "$H")
@@ -655,7 +681,7 @@ if adapter "$H" finish "$RESULT" --failed >/dev/null 2>&1; then
 fi
 assert_absent "$H/state/procevent/linear-intake.source" "a refused finish arms nothing"
 adapter "$H" finish "$RESULT" --failed 'cleanup' >/dev/null
-pass "finish acknowledges every pickup and re-arms only when the write-back took"
+pass "finish acknowledges every captured result and re-arms only when the pickup left the queue"
 
 # --- acknowledging without arming ends the pickup loop -----------------------
 # The failed-claim branch acknowledges and stops without arming. The two halves
