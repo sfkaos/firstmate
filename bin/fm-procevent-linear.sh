@@ -6,6 +6,8 @@
 #
 # Usage:
 #   fm-procevent-linear.sh arm
+#   fm-procevent-linear.sh finish <result-file> --claimed
+#   fm-procevent-linear.sh finish <result-file> --failed <reason>
 #   fm-procevent-linear.sh classify <result-file>
 #   fm-procevent-linear.sh terminal <result-file>
 #   fm-procevent-linear.sh field <result-file> <name>
@@ -25,6 +27,11 @@
 #            poll interval. That check belongs here, where an operator is
 #            present, and never on the poll path. The runner starts the poller on
 #            the watcher's next cycle; arm never blocks on the queue itself.
+# finish     End one captured pickup. ALWAYS acknowledges it, and re-arms only
+#            on --claimed. --failed <reason> is for a pickup whose Linear
+#            write-back did not take, and it deliberately leaves intake
+#            disarmed. This is the only completion path the handling skill uses;
+#            see WHY FINISH EXISTS below.
 # classify   Print the outcome class a handler should act on: issue, empty,
 #            config-error, auth-error, api-error, invalid, or unknown.
 # terminal   Exit 0. Every captured Linear result ends this poll generation -
@@ -39,14 +46,20 @@
 #            still the supported explicit path after a captured result already
 #            retired the source itself.
 #
-# RE-ARMING AFTER A PICKUP. The handling skill takes the issue off the queue -
-# by moving it out of the queue status, or, when the team has no project
-# mapping, by unassigning it and moving it to Shaping - acknowledges the captured
-# result with `bin/fm-procevent.sh handled`, and then runs `arm` again. That
-# order matters: the acknowledgement is what releases arm's own refusal, and
-# taking the issue off the queue first is what stops the next poll from
-# returning it. .agents/skills/linear-intake/SKILL.md owns the procedure, every
-# path of it, including the unroutable one.
+# WHY FINISH EXISTS. Re-arming is only safe once the issue has actually left the
+# queue - moved out of the queue status by a claim, or unassigned and parked by
+# the unroutable path. When a write-back does not take, the issue is still
+# assigned and still queued, so re-arming hands the poller the same issue again
+# within one poll interval: a wake, a failure, and another wake, unattended, for
+# as long as nobody is watching. Acknowledging is still required on that path,
+# because an unacknowledged pickup re-announces on every watcher cycle instead.
+#
+# So the two halves are one command rather than two the caller sequences. finish
+# always acknowledges and arms only on --claimed, which makes "re-armed after a
+# write-back that failed" unrepresentable rather than merely discouraged - a
+# procedure that gets it wrong cannot express the wrong thing, and a path added
+# later inherits the rule for free. .agents/skills/linear-intake/SKILL.md owns
+# which outcome each of its paths reports; this file owns what each one does.
 #
 # THIS ADAPTER APPLIES NOTHING BY ITSELF. It has no autohandle command, because
 # turning a Linear issue into dispatched firstmate work is judgment - which
@@ -77,7 +90,7 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 SOURCE_ID=${FM_LINEAR_SOURCE_ID:-linear-intake}
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
-usage() { sed -n '2,60p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,73p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
 
 # arm reaches Linear, so this process can hold the credential header; releasing
 # it belongs to these traps, exactly as in the poller and the client.
@@ -126,6 +139,41 @@ cmd_arm() {
   printf 'watching Linear for %s work in the %s column; %s and %s both exist on every mapped team\n' \
     "$FM_LINEAR_FIELD" "$FM_LINEAR_QUEUE_STATUS" "$FM_LINEAR_QUEUE_STATUS" "$FM_LINEAR_STATE_IN_PROGRESS"
   printf 'starts on the watcher'"'"'s next cycle; or run: bin/fm-procevent.sh reconcile\n'
+}
+
+# End one captured pickup: acknowledge it, then re-arm only when the caller can
+# say the Linear write-back took. The acknowledgement is unconditional because
+# both outcomes are genuinely handled; the arming is not, because only one of
+# them left the issue off the queue. Nothing here reaches Linear beyond what arm
+# already does.
+cmd_finish() {  # <result-file> --claimed | --failed <reason>
+  local file=${1-} outcome=${2-} reason=${3-} sequence
+  [ -n "$file" ] && [ -n "$outcome" ] || usage
+  [ -f "$file" ] || die "result file does not exist: $file"
+  case "$outcome" in
+    --claimed)
+      [ "$#" -eq 2 ] || die "--claimed takes no further argument" ;;
+    --failed)
+      [ "$#" -eq 3 ] && [ -n "$reason" ] \
+        || die "--failed needs the concrete reason the Linear write-back did not take" ;;
+    *)
+      die "unknown pickup outcome: $outcome (expected --claimed or --failed <reason>)" ;;
+  esac
+  sequence=${file##*/}
+  sequence=${sequence%.result}
+  sequence=${sequence##*.}
+  case "$sequence" in
+    ''|*[!0-9]*) die "cannot read a sequence from the result file name: $file" ;;
+  esac
+  "$SCRIPT_DIR/fm-procevent.sh" handled "$SOURCE_ID" "$sequence" || exit 1
+  if [ "$outcome" = --failed ]; then
+    printf '%s: not re-armed\n' "$SOURCE_ID"
+    printf 'Linear intake is now disarmed because a write-back did not take: %s\n' \
+      "$(fm_linear_sanitize_line "$reason")"
+    printf 'the issue is likely still assigned and still queued; fix that, then run: bin/fm-procevent-linear.sh arm\n'
+    return 0
+  fi
+  cmd_arm
 }
 
 cmd_retire() {
@@ -189,6 +237,7 @@ cmd_terminal() {
 
 case "${1-}" in
   arm)       shift; cmd_arm "$@" ;;
+  finish)    shift; cmd_finish "$@" ;;
   retire)    shift; cmd_retire "$@" ;;
   source-id) shift; [ "$#" -eq 0 ] || usage; cmd_source_id ;;
   classify)  shift; cmd_classify "$@" ;;

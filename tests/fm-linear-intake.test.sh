@@ -579,6 +579,84 @@ assert_contains "$out" "armed: linear-intake" "the source re-arms once the picku
 adapter "$H" retire >/dev/null
 pass "a pickup becomes a durable wake, retires its source, and re-arms after acknowledgement"
 
+# --- finish is the seam: a failed write-back can never re-arm ----------------
+# Every path through the handling procedure ends at this one command, so this
+# covers the whole class at once rather than one known path at a time: whatever
+# a path did in Linear, it can only report --claimed or --failed, and only
+# --claimed can leave a registration behind. A path added later inherits that.
+capture_pickup() {  # <home> -> prints the captured result file
+  local home=$1 result='' candidate
+  FM_HOME="$home" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_ISSUES="$MATCH" \
+    "$ROOT/bin/fm-procevent-linear.sh" arm >/dev/null
+  FM_HOME="$home" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_ISSUES="$MATCH" \
+    "$ROOT/bin/fm-procevent.sh" reconcile >/dev/null
+  for _ in $(seq 1 150); do
+    for candidate in "$home/state/procevent-inbox/linear-intake".*.result; do
+      [ -e "$candidate" ] || continue
+      result=$candidate
+      break
+    done
+    [ -n "$result" ] && break
+    sleep 0.1
+  done
+  # A captured pickup is terminal, so the runner retires the source itself.
+  # Wait for that, exactly as the handling procedure would be running after it.
+  for _ in $(seq 1 100); do
+    [ ! -e "$home/state/procevent/linear-intake.source" ] && break
+    sleep 0.1
+  done
+  printf '%s\n' "$result"
+}
+
+# A write-back that did not take: acknowledged, and deliberately not re-armed.
+H="$TMP_ROOT/h-finish-failed"; new_home "$H"
+RESULT=$(capture_pickup "$H")
+[ -n "$RESULT" ] || fail "the supervised poller captured no result"
+out=$(adapter "$H" finish "$RESULT" --failed 'Linear refused the unassign: HTTP 503')
+assert_contains "$out" "handled: linear-intake" "a failed write-back still acknowledges the pickup"
+assert_contains "$out" "linear-intake: not re-armed" "a failed write-back says it did not re-arm"
+assert_contains "$out" "now disarmed" "a failed write-back says intake is now disarmed"
+assert_contains "$out" "HTTP 503" "the concrete reason is carried through"
+assert_not_contains "$out" "armed: linear-intake" "a failed write-back never reports an arm"
+assert_absent "$H/state/procevent/linear-intake.source" "a failed write-back leaves nothing registered"
+for _ in 1 2 3; do
+  FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_ISSUES="$MATCH" \
+    "$ROOT/bin/fm-procevent.sh" reconcile >/dev/null
+done
+sleep 2
+assert_absent "$H/state/procevent/linear-intake.source" "no watcher cycle re-registers it either"
+# The acknowledgement really landed: arm would refuse an unacknowledged pickup.
+out=$(adapter "$H" arm)
+assert_contains "$out" "armed: linear-intake" "the pickup was acknowledged, so a deliberate arm still works"
+adapter "$H" retire >/dev/null
+
+# A write-back that took: acknowledged and re-armed, in the one command.
+H="$TMP_ROOT/h-finish-claimed"; new_home "$H"
+RESULT=$(capture_pickup "$H")
+[ -n "$RESULT" ] || fail "the supervised poller captured no result"
+out=$(adapter "$H" finish "$RESULT" --claimed)
+assert_contains "$out" "handled: linear-intake" "a claimed pickup acknowledges too"
+assert_contains "$out" "armed: linear-intake" "a claimed pickup re-arms"
+assert_present "$H/state/procevent/linear-intake.source" "a claimed pickup leaves the source registered"
+adapter "$H" retire >/dev/null
+
+# There is no third form, so no path can express "re-arm anyway".
+H="$TMP_ROOT/h-finish-shape"; new_home "$H"
+RESULT=$(capture_pickup "$H")
+[ -n "$RESULT" ] || fail "the supervised poller captured no result"
+if adapter "$H" finish "$RESULT" >/dev/null 2>&1; then
+  fail "finish must require an explicit outcome"
+fi
+if adapter "$H" finish "$RESULT" --done >/dev/null 2>&1; then
+  fail "finish must refuse an unrecognized outcome"
+fi
+if adapter "$H" finish "$RESULT" --failed >/dev/null 2>&1; then
+  fail "a failed finish must name the concrete reason"
+fi
+assert_absent "$H/state/procevent/linear-intake.source" "a refused finish arms nothing"
+adapter "$H" finish "$RESULT" --failed 'cleanup' >/dev/null
+pass "finish acknowledges every pickup and re-arms only when the write-back took"
+
 # --- acknowledging without arming ends the pickup loop -----------------------
 # The failed-claim branch acknowledges and stops without arming. The two halves
 # do different jobs, and this pins both: acknowledging stops the wake repeating,
@@ -609,7 +687,9 @@ count_results() {
   printf '%s\n' "$n"
 }
 count_wakes() {
-  grep -c 'procevent linear linear-intake' "$H/state/.wake-queue" 2>/dev/null || true
+  local n
+  n=$(grep -c 'procevent linear linear-intake' "$H/state/.wake-queue" 2>/dev/null) || n=0
+  printf '%s\n' "${n:-0}"
 }
 for _ in $(seq 1 150); do
   [ "$(count_wakes)" -gt 0 ] && break

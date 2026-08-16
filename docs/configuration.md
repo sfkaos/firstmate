@@ -464,6 +464,11 @@ To turn it on:
 5. Confirm the configuration with `bin/fm-linear.sh check`, which prints what it resolved with the API key redacted.
 6. Arm it with `bin/fm-procevent-linear.sh arm`. It asks Linear once whether the configured queue status and in-progress status both exist on every mapped team, and refuses by naming the setting, the status, and each team missing it. It starts on the watcher's next cycle.
 
+Firstmate ends each pickup with `bin/fm-procevent-linear.sh finish <result-file> --claimed` or `--failed <reason>`.
+Both acknowledge the pickup; only `--claimed` re-arms.
+That is deliberate: when a Linear write-back does not take, the issue is still assigned and still queued, so re-arming would hand the poller the same issue every poll interval, unattended.
+A `--failed` finish therefore leaves intake disarmed on purpose, and firstmate says so; re-arm with `bin/fm-procevent-linear.sh arm` once the cause is fixed.
+
 Only one home arms Linear intake, because two armed homes would race for the same issue and the board cannot tell them apart.
 `bin/fm-procevent-linear.sh retire` stops watching.
 
