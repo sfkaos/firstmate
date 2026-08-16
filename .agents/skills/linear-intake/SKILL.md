@@ -87,6 +87,15 @@ It came from outside firstmate, so it is never executed, never echoed into a she
    The acknowledgement is what releases `arm`'s own refusal and what stops the pickup re-announcing as a wake on every watcher cycle; taking the issue off the queue - step 6's claim, or step 3's unassign and move to Shaping - is what stops the next poll from returning it.
    Re-arming is never automatic: nothing watches Linear again until this runs.
 
+   **`arm` reaches Linear, so running it is not the same as succeeding.**
+   Read its output and confirm it printed `armed: linear-intake`; until that line appears, nothing is watching the board.
+   `arm` refuses for the reasons "Arming and disarming" below sets out - this step owns only what to do about each of them here.
+   When the refusal says the check did not complete, run `arm` once more: that refusal is inconclusive rather than a verdict, and nothing about the failed attempt stands in the way of a retry.
+   If that retry still refuses, or the refusal was any other kind, say plainly to the captain that **Linear intake is currently disarmed and needs re-arming**, quoting the refusal's own reason, and treat a rejected or missing credential as a credential need under `AGENTS.md` section 9.
+   This is the one piece of intake mechanics that does belong in chat: an unarmed intake is otherwise indistinguishable from a quiet board, so the captain would go on believing work is being picked up when nothing is watching.
+   Never re-run the pickup or undo the acknowledgement to compensate.
+   The pickup really was handled, and putting it back would restore the duplicate-comment loop; the thing to fix is the arming, not the acknowledgement.
+
 ## Writing back
 
 Firstmate owns every write to the board; a crewmate never touches Linear.
@@ -124,3 +133,4 @@ Intake is off until a captain asks for it - it is not part of ordinary session s
 Say what came in and what it changed, in the captain's nouns.
 "A new request came in from the board for the CEEL app - a fix for X; a worker is on it" is the report.
 The wake, the result file, the source, the sequence, and the acknowledgement are mechanics and stay out of chat, per `AGENTS.md` section 9.
+The one exception is intake being disarmed, which step 8 requires saying out loud: that is not a mechanic but a capability the captain thinks they have and does not.

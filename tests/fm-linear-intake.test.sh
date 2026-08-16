@@ -454,11 +454,15 @@ assert_contains "$out" "did not complete" "an unreachable Linear says the check 
 assert_not_contains "$out" "armed: linear-intake" "an incomplete check never reports a verified arm"
 assert_absent "$H/state/procevent/linear-intake.source" "an incomplete check registers nothing"
 
-# And it arms once every mapped team really has the configured status.
+# An inconclusive refusal leaves nothing behind that blocks the immediate retry
+# the handling skill's step 8 makes on exactly this reason. Re-arming is the only
+# thing that puts intake back after a pickup retires its source, so a refusal
+# that could not be retried would leave intake off for good.
 out=$(adapter "$H" arm)
-assert_contains "$out" "armed: linear-intake" "arm succeeds when every mapped team has the queue status"
+assert_contains "$out" "armed: linear-intake" "arm retried straight after an incomplete check succeeds"
+assert_present "$H/state/procevent/linear-intake.source" "the retry registers the source"
 adapter "$H" retire >/dev/null
-pass "arm verifies the queue status on every mapped team and refuses by name when it is absent"
+pass "arm verifies the queue status on every mapped team, refuses by name when it is absent, and stays retryable"
 
 # --- no credential-bearing file survives a command ---------------------------
 # The API key reaches the API through a mode-0600 header file. Its lifetime
