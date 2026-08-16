@@ -114,7 +114,9 @@ A Shaping name that is wrong for some team surfaces as a failed move on the firs
    Confirm it printed `moved:`; a claim that did not happen is the completion contract's failed outcome.
    If it did not, stop here and do not dispatch - the issue never left the queue, so there is nothing to dispatch against.
    `arm` proves the configured in-progress status exists on every mapped team, so the cause left is usually a Linear write that failed on the day rather than a name that is wrong; either way the fix belongs to a human.
-   Then `bin/fm-linear.sh comment <identifier>` with a short pickup note naming what firstmate is going to do.
+   Then `bin/fm-linear.sh comment <identifier>` with a short pickup note naming what firstmate is going to do, and confirm that printed `commented:` too.
+   A comment that did not post is the completion contract's failed outcome exactly as a failed claim is; the rule does not care which command failed.
+   The claim itself landed, so the issue is off the queue and the work is properly claimed - dispatch continues, and step 8 reports the failed outcome with the comment's error.
 
 7. **File and dispatch.** File the backlog item, write the brief with `bin/fm-brief.sh`, and spawn under `AGENTS.md` sections 4, 7, and 11.
    Record the issue identifier and URL in the backlog item so the work stays traceable back to the board.
@@ -125,8 +127,9 @@ A Shaping name that is wrong for some team surfaces as a failed move on the firs
    bin/fm-procevent-linear.sh finish <result-file> --claimed
    bin/fm-procevent-linear.sh finish <result-file> --failed "<the concrete reason>"
    ```
-   A dispatched pickup whose step 6 claim landed, and an unroutable issue whose step 3 unassign and move both landed, are `--claimed`.
-   Everything else is `--failed` with the real error as the reason: a pickup whose write-back did not take, and every non-`issue` class step 1 stopped at.
+   `--claimed` requires that EVERY Linear write-back the path made printed its success line - step 6's claim and its pickup comment, or step 3's unassign, move, and comment.
+   Anything less is `--failed` with the real error as the reason: any write-back that did not take, and every non-`issue` class step 1 stopped at.
+   There is no per-command exception; the contract above says why the rule stays uniform.
    `finish` acknowledges either way and re-arms only on `--claimed`; it is the only thing that ends a result, so nothing has to remember which half to skip.
 
    **`--claimed` reaches Linear, so running it is not the same as succeeding.**
