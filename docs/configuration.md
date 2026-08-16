@@ -460,9 +460,9 @@ To turn it on:
 1. Create a Linear personal API key at Linear > Settings > Security & access > Personal API keys, and put it in `config/linear.env` as `LINEAR_API_KEY`.
 2. Decide which Linear identity queued work is assigned to - a dedicated user for firstmate, or a native Linear agent - and put its email, display name, or user id in `LINEAR_AGENT_IDENTITY`. Give that identity access to every team you intend to queue work from.
 3. Map each Linear team key to the registered project in `data/projects.md` that its work belongs to, as `LINEAR_TEAM_MAP=<TEAM_KEY>=<project>` pairs separated by commas. An issue on an unlisted team is reported as unmapped and never guessed at.
-4. Check what your board actually calls its queue column with `bin/fm-linear.sh states <any issue identifier>`, and set `LINEAR_QUEUE_STATUS` to that exact name if it is not `Todo`. The same listing is what the write-back status names have to match.
+4. Check what your boards actually call their queue and in-progress columns with `bin/fm-linear.sh states <any issue identifier>`, and set `LINEAR_QUEUE_STATUS` and `LINEAR_STATE_IN_PROGRESS` to those exact names if they are not `Todo` and `In Progress`. Both are single global settings, so every mapped team has to use the same two names; the same listing is what the remaining write-back status names have to match.
 5. Confirm the configuration with `bin/fm-linear.sh check`, which prints what it resolved with the API key redacted.
-6. Arm it with `bin/fm-procevent-linear.sh arm`. It asks Linear once whether the configured queue status exists on every mapped team and refuses by name if it does not, so a trigger that could never fire is caught here rather than looking like an empty queue forever. It starts on the watcher's next cycle.
+6. Arm it with `bin/fm-procevent-linear.sh arm`. It asks Linear once whether the configured queue status and in-progress status both exist on every mapped team, and refuses by naming the setting, the status, and each team missing it. It starts on the watcher's next cycle.
 
 Only one home arms Linear intake, because two armed homes would race for the same issue and the board cannot tell them apart.
 `bin/fm-procevent-linear.sh retire` stops watching.
@@ -475,11 +475,18 @@ An issue on a team with no `LINEAR_TEAM_MAP` entry is handed back rather than gu
 Shaping is where it parks because every team in these workspaces already has that status: it is of type unstarted but is not the queue status name, so a parked issue cannot re-trigger.
 
 `LINEAR_QUEUE_FIELD` selects which issue field has to hold the identity, `assignee` (the default) or `delegate` (Linear's field for a native agent); it is a closed set, so an unrecognized value is refused rather than passed through to the API.
-`LINEAR_QUEUE_STATUS` (default `Todo`) is the workflow status name that queues work, matched exactly on both the server filter and a second client-side check; `bin/fm-procevent-linear.sh arm` verifies that exact name against every mapped team before it registers anything, and the claim check in `bin/fm-linear.sh move` compares by that same exact rule, so a case difference cannot pass one gate and fail another.
+`LINEAR_QUEUE_STATUS` (default `Todo`) is the workflow status name that queues work, matched exactly on both the server filter and a second client-side check; the claim check in `bin/fm-linear.sh move` compares by that same exact rule, so a case difference cannot pass one gate and fail another.
 `LINEAR_POLL_INTERVAL` (default 60) is the wait between checks while nothing is queued.
 `LINEAR_STATE_IN_PROGRESS`, `LINEAR_STATE_IN_REVIEW`, `LINEAR_STATE_DONE`, `LINEAR_STATE_SHAPING`, and `LINEAR_STATE_BLOCKED` name the workspace states firstmate moves an issue to at each milestone, defaulting to `In Progress`, `In Review`, `Done`, and `Shaping`; `bin/fm-linear.sh states <identifier>` lists what a team actually has when one of those names is wrong.
 `LINEAR_STATE_BLOCKED` has no default, because a board without a Blocked column is ordinary: a slot with no configured status name means that milestone is comment-only, so firstmate posts the real error and leaves the issue where it is rather than moving it somewhere approximate.
 Those names are write-back only; `LINEAR_QUEUE_STATUS` alone decides what triggers.
+
+`bin/fm-procevent-linear.sh arm` proves `LINEAR_QUEUE_STATUS` and `LINEAR_STATE_IN_PROGRESS` against every mapped team, in one request, before it registers anything.
+Those two are checked and the other write-back names are not because those two are the ones that can close a loop: a queue status no board has is a trigger that watches nothing and reads exactly like an empty queue, and an in-progress status a team lacks makes every pickup on that team fail its claim, leaving the issue assigned and queued for the next poll to find again, once per `LINEAR_POLL_INTERVAL`, unattended.
+A failure on any later write-back status cannot loop, because the issue has already left the queue by then.
+The refusal names the setting, the status it is set to, and every team missing it, and lists what those teams really have; correct the setting and run `arm` again.
+Arm also refuses when `LINEAR_STATE_IN_PROGRESS` and `LINEAR_QUEUE_STATUS` are the same name, since claiming an issue into the status it is already queued in would not take it off the queue.
+A refusal saying the check could not complete is a different thing - Linear was unreachable or the credential was rejected - and means retry rather than that a name is wrong.
 `LINEAR_API_URL` (default `https://api.linear.app/graphql`) exists for a proxy or a test double.
 
 The API key is read inside the poller and reaches the API only through a private mode-`0600` header file, so it never appears in a command line, a process listing, a captured result, or a diagnostic; an error message that echoes it back is redacted before anything prints it.

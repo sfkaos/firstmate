@@ -16,13 +16,15 @@
 #            "linear-intake". Refuses when the Linear configuration is absent or
 #            incomplete, when the source is already armed, and when a captured
 #            pickup has not been acknowledged yet, so re-arming can never drop a
-#            pickup on the floor. It also makes ONE call to Linear to confirm the
-#            configured queue status exists on every mapped team, because a
-#            trigger that names a status no board has is silently dead and looks
-#            exactly like an empty queue; that check belongs here, where an
-#            operator is present, and never on the poll path. The runner starts
-#            the poller on the watcher's next cycle; arm never blocks on the
-#            queue itself.
+#            pickup on the floor. It also makes ONE call to Linear to confirm
+#            that both statuses the intake loop turns on - the queue status and
+#            the in-progress status that claims a pickup - exist on every mapped
+#            team, because either one missing leaves a loop nobody is watching:
+#            a trigger that is silently dead and looks exactly like an empty
+#            queue, or a pickup that fails its claim and is picked up again every
+#            poll interval. That check belongs here, where an operator is
+#            present, and never on the poll path. The runner starts the poller on
+#            the watcher's next cycle; arm never blocks on the queue itself.
 # classify   Print the outcome class a handler should act on: issue, empty,
 #            config-error, auth-error, api-error, invalid, or unknown.
 # terminal   Exit 0. Every captured Linear result ends this poll generation -
@@ -75,7 +77,7 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 SOURCE_ID=${FM_LINEAR_SOURCE_ID:-linear-intake}
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
-usage() { sed -n '2,58p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,60p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
 
 # arm reaches Linear, so this process can hold the credential header; releasing
 # it belongs to these traps, exactly as in the poller and the client.
@@ -104,24 +106,25 @@ cmd_arm() {
   [ "$pending" -eq 0 ] \
     || die "a captured Linear pickup is still unacknowledged; handle it before re-arming: $SOURCE_ID"
   # Last, after every cheap local check, because it is the one step that costs a
-  # network call. Arming with a queue status no mapped team has would leave a
-  # trigger that can never fire and reports nothing, which is indistinguishable
-  # from an empty queue; arm is retryable, so refusing here costs one retry.
+  # network call. Both statuses the intake loop turns on are proved against every
+  # mapped team here: a queue status no board has is a trigger that can never
+  # fire, and an in-progress status a team lacks makes every pickup on that team
+  # fail its claim and be picked up again. Arm is retryable, so refusing costs
+  # one retry rather than leaving either loop running unattended.
   fm_linear_open_auth_header || die "cannot stage the Linear credential"
-  if ! fm_linear_verify_queue_status; then
+  if ! fm_linear_verify_statuses; then
     printf 'error: %s\n' "$FM_LINEAR_VERIFY_ERROR" >&2
     if [ -n "$FM_LINEAR_VERIFY_DETAIL" ]; then
-      printf 'available states:\n' >&2
       printf '%s\n' "$FM_LINEAR_VERIFY_DETAIL" >&2
     fi
-    printf 'set LINEAR_QUEUE_STATUS in %s to the status this board really queues work in\n' \
+    printf 'correct that setting in %s to match what these boards really call the status\n' \
       "$(fm_linear_config_path)" >&2
     exit 1
   fi
   "$SCRIPT_DIR/fm-procevent.sh" register linear "$SOURCE_ID" -- "$SCRIPT_DIR/fm-linear-poll.sh" || exit 1
   printf 'armed: %s\n' "$SOURCE_ID"
-  printf 'watching Linear for %s work in the %s column (verified on every mapped team)\n' \
-    "$FM_LINEAR_FIELD" "$FM_LINEAR_QUEUE_STATUS"
+  printf 'watching Linear for %s work in the %s column; %s and %s both exist on every mapped team\n' \
+    "$FM_LINEAR_FIELD" "$FM_LINEAR_QUEUE_STATUS" "$FM_LINEAR_QUEUE_STATUS" "$FM_LINEAR_STATE_IN_PROGRESS"
   printf 'starts on the watcher'"'"'s next cycle; or run: bin/fm-procevent.sh reconcile\n'
 }
 

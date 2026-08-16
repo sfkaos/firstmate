@@ -85,11 +85,12 @@ SH
 chmod +x "$STUB"
 
 # The workflow statuses the mapped teams have, as `arm`'s one verification call
-# sees them: every team carries Todo, and Shaping alongside it.
+# sees them: every team carries both statuses arm proves - the queue status and
+# the in-progress status - plus Shaping.
 TEAM_STATES_OK="$TMP_ROOT/team-states-ok.json"
 cat > "$TEAM_STATES_OK" <<'EOF'
 200
-{"data":{"workflowStates":{"nodes":[{"name":"Todo","team":{"key":"CEE"}},{"name":"Shaping","team":{"key":"CEE"}},{"name":"In Progress","team":{"key":"CEE"}},{"name":"Todo","team":{"key":"LAY"}},{"name":"Shaping","team":{"key":"LAY"}}]}}}
+{"data":{"workflowStates":{"nodes":[{"name":"Todo","team":{"key":"CEE"}},{"name":"Shaping","team":{"key":"CEE"}},{"name":"In Progress","team":{"key":"CEE"}},{"name":"Todo","team":{"key":"LAY"}},{"name":"Shaping","team":{"key":"LAY"}},{"name":"In Progress","team":{"key":"LAY"}}]}}}
 EOF
 export FM_LINEAR_TEST_TEAM_STATES="$TEAM_STATES_OK"
 
@@ -412,7 +413,7 @@ pass "the adapter arms, refuses duplicates, retires, classifies, and revalidates
 TEAM_STATES_PARTIAL="$TMP_ROOT/team-states-partial.json"
 cat > "$TEAM_STATES_PARTIAL" <<'EOF'
 200
-{"data":{"workflowStates":{"nodes":[{"name":"Todo","team":{"key":"CEE"}},{"name":"Backlog","team":{"key":"LAY"}},{"name":"Shaping","team":{"key":"LAY"}}]}}}
+{"data":{"workflowStates":{"nodes":[{"name":"Todo","team":{"key":"CEE"}},{"name":"In Progress","team":{"key":"CEE"}},{"name":"Backlog","team":{"key":"LAY"}},{"name":"In Progress","team":{"key":"LAY"}},{"name":"Shaping","team":{"key":"LAY"}}]}}}
 EOF
 H="$TMP_ROOT/h-arm-verify"; new_home "$H"
 out=$(FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_TEAM_STATES="$TEAM_STATES_PARTIAL" \
@@ -428,7 +429,7 @@ assert_absent "$H/state/procevent/linear-intake.source" "a refused arm registers
 TEAM_STATES_NONE="$TMP_ROOT/team-states-none.json"
 cat > "$TEAM_STATES_NONE" <<'EOF'
 200
-{"data":{"workflowStates":{"nodes":[{"name":"Backlog","team":{"key":"CEE"}},{"name":"Backlog","team":{"key":"LAY"}}]}}}
+{"data":{"workflowStates":{"nodes":[{"name":"Backlog","team":{"key":"CEE"}},{"name":"In Progress","team":{"key":"CEE"}},{"name":"Backlog","team":{"key":"LAY"}},{"name":"In Progress","team":{"key":"LAY"}}]}}}
 EOF
 out=$(FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_TEAM_STATES="$TEAM_STATES_NONE" \
   "$ROOT/bin/fm-procevent-linear.sh" arm 2>&1); rc=$?
@@ -463,6 +464,57 @@ assert_contains "$out" "armed: linear-intake" "arm retried straight after an inc
 assert_present "$H/state/procevent/linear-intake.source" "the retry registers the source"
 adapter "$H" retire >/dev/null
 pass "arm verifies the queue status on every mapped team, refuses by name when it is absent, and stays retryable"
+
+# --- arm verifies the claim status too, on every mapped team -----------------
+# An in-progress status a team lacks is the loop the queue-status check does not
+# catch: the pickup fires, the claim refuses, the issue stays assigned and
+# queued, and the next poll picks it up again - a model turn per poll interval,
+# unattended. Every mapped team carries the queue status here, so only the claim
+# status is in question.
+TEAM_STATES_NO_CLAIM="$TMP_ROOT/team-states-no-claim.json"
+cat > "$TEAM_STATES_NO_CLAIM" <<'EOF'
+200
+{"data":{"workflowStates":{"nodes":[{"name":"Todo","team":{"key":"CEE"}},{"name":"In Progress","team":{"key":"CEE"}},{"name":"Todo","team":{"key":"LAY"}},{"name":"Doing","team":{"key":"LAY"}}]}}}
+EOF
+H="$TMP_ROOT/h-arm-claim"; new_home "$H"
+out=$(FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_TEAM_STATES="$TEAM_STATES_NO_CLAIM" \
+  "$ROOT/bin/fm-procevent-linear.sh" arm 2>&1); rc=$?
+[ "$rc" -ne 0 ] || fail "arming when a mapped team lacks the in-progress status must be refused"
+assert_contains "$out" "LINEAR_STATE_IN_PROGRESS" "the refusal names the setting that is wrong"
+assert_contains "$out" "In Progress" "the refusal names the status that is missing"
+assert_contains "$out" "LAY" "the refusal names the team it is missing from"
+assert_contains "$out" "Doing" "the refusal lists what that team really calls it"
+assert_not_contains "$out" "armed: linear-intake" "a refused arm never reports success"
+assert_absent "$H/state/procevent/linear-intake.source" "a missing claim status registers nothing"
+
+# Both statuses missing on both teams: every one is named, not just the first.
+TEAM_STATES_NEITHER="$TMP_ROOT/team-states-neither.json"
+cat > "$TEAM_STATES_NEITHER" <<'EOF'
+200
+{"data":{"workflowStates":{"nodes":[{"name":"Backlog","team":{"key":"CEE"}},{"name":"Backlog","team":{"key":"LAY"}}]}}}
+EOF
+out=$(FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_TEAM_STATES="$TEAM_STATES_NEITHER" \
+  "$ROOT/bin/fm-procevent-linear.sh" arm 2>&1); rc=$?
+[ "$rc" -ne 0 ] || fail "arming with neither status present must be refused"
+assert_contains "$out" "LINEAR_QUEUE_STATUS" "both missing settings are named, the queue status"
+assert_contains "$out" "LINEAR_STATE_IN_PROGRESS" "both missing settings are named, the claim status"
+assert_contains "$out" CEE "every affected team is named, CEE"
+assert_contains "$out" LAY "every affected team is named, LAY"
+
+# A claim status equal to the queue status could never take an issue off the
+# queue, so every pickup would fail its claim. That is knowable without asking.
+H_SAME="$TMP_ROOT/h-arm-same"; new_home "$H_SAME" 'LINEAR_STATE_IN_PROGRESS=Todo'
+out=$(adapter "$H_SAME" arm 2>&1); rc=$?
+[ "$rc" -ne 0 ] || fail "a claim status equal to the queue status must be refused"
+assert_contains "$out" "picked up again" "the refusal says the issue would come back"
+assert_absent "$H_SAME/state/procevent/linear-intake.source" "that configuration registers nothing"
+
+# And it arms when every mapped team has both.
+out=$(adapter "$H" arm)
+assert_contains "$out" "armed: linear-intake" "arm succeeds when every mapped team has both statuses"
+assert_contains "$out" "In Progress" "the armed line names the verified claim status"
+adapter "$H" retire >/dev/null
+pass "arm verifies the claim status on every mapped team as well as the queue status"
 
 # --- no credential-bearing file survives a command ---------------------------
 # The API key reaches the API through a mode-0600 header file. Its lifetime
@@ -526,6 +578,61 @@ out=$(adapter "$H" arm)
 assert_contains "$out" "armed: linear-intake" "the source re-arms once the pickup is acknowledged"
 adapter "$H" retire >/dev/null
 pass "a pickup becomes a durable wake, retires its source, and re-arms after acknowledgement"
+
+# --- acknowledging without arming ends the pickup loop -----------------------
+# The failed-claim branch acknowledges and stops without arming. The two halves
+# do different jobs, and this pins both: acknowledging stops the wake repeating,
+# and not arming stops the poller re-matching an issue that is still assigned
+# and still queued - which is exactly the state a failed claim leaves behind.
+H="$TMP_ROOT/h-failed-claim"; new_home "$H"
+FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_ISSUES="$MATCH" \
+  "$ROOT/bin/fm-procevent-linear.sh" arm >/dev/null
+FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_ISSUES="$MATCH" \
+  "$ROOT/bin/fm-procevent.sh" reconcile >/dev/null
+RESULT=
+for _ in $(seq 1 150); do
+  for candidate in "$H/state/procevent-inbox/linear-intake".*.result; do
+    [ -e "$candidate" ] || continue
+    RESULT=$candidate
+    break
+  done
+  [ -n "$RESULT" ] && break
+  sleep 0.1
+done
+[ -n "$RESULT" ] || fail "the supervised poller captured no result"
+# The claim would fail here; CEE-42 stays assigned and in Todo in $MATCH.
+count_results() {
+  local n=0 candidate
+  for candidate in "$H/state/procevent-inbox/linear-intake".*.result; do
+    [ -e "$candidate" ] && n=$((n + 1))
+  done
+  printf '%s\n' "$n"
+}
+count_wakes() {
+  grep -c 'procevent linear linear-intake' "$H/state/.wake-queue" 2>/dev/null || true
+}
+for _ in $(seq 1 150); do
+  [ "$(count_wakes)" -gt 0 ] && break
+  sleep 0.1
+done
+[ "$(count_wakes)" -gt 0 ] || fail "the pickup never reached the durable wake queue"
+seq_no=${RESULT%.result}; seq_no=${seq_no##*.}
+FM_HOME="$H" "$ROOT/bin/fm-procevent.sh" handled linear-intake "$seq_no" >/dev/null
+results_before=$(count_results)
+wakes_before=$(count_wakes)
+# Watcher cycles keep running; none of them may restart the poller or
+# re-announce the pickup that was already acknowledged.
+for _ in 1 2 3; do
+  FM_HOME="$H" FM_LINEAR_GRAPHQL_CMD="$STUB" FM_LINEAR_TEST_ISSUES="$MATCH" \
+    "$ROOT/bin/fm-procevent.sh" reconcile >/dev/null
+done
+sleep 2
+[ "$(count_results)" = "$results_before" ] \
+  || fail "an unarmed source must capture no further pickup of the same issue"
+assert_absent "$H/state/procevent/linear-intake.source" "not arming leaves nothing registered to restart"
+[ "$(count_wakes)" = "$wakes_before" ] \
+  || fail "an acknowledged pickup must stop re-announcing as a wake"
+pass "acknowledging without arming stops both the repeat wake and the re-pickup"
 
 # --- the client reads and writes one issue, and leaks no credential ----------
 H="$TMP_ROOT/h-client"; new_home "$H"

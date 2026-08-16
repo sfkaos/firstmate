@@ -47,9 +47,10 @@
 #   fm_linear_resolve_user_id          - resolve the workspace user id for the
 #                                        configured identity into FM_LINEAR_USER_ID
 #   fm_linear_team_keys_json           - the mapped team keys as a JSON array
-#   fm_linear_verify_queue_status      - confirm the configured queue status name
-#                                        exists on every mapped team; on failure
-#                                        sets FM_LINEAR_VERIFY_ERROR and
+#   fm_linear_verify_statuses          - confirm the configured queue status and
+#                                        in-progress status both exist on every
+#                                        mapped team; on failure sets
+#                                        FM_LINEAR_VERIFY_ERROR and
 #                                        FM_LINEAR_VERIFY_DETAIL and returns 1
 #   fm_linear_team_key_valid / _identifier_valid / _issue_id_valid / _url_valid
 #
@@ -503,7 +504,7 @@ fm_linear_resolve_user_id() {
   return 1
 }
 
-# --- queue status verification -----------------------------------------------
+# --- configured status verification -------------------------------------------
 
 # Print the mapped team keys as a JSON array, for binding as a GraphQL variable.
 fm_linear_team_keys_json() {
@@ -514,33 +515,55 @@ fm_linear_team_keys_json() {
   printf '%s' "$out" | jq -Rs 'split("\n") | map(select(length > 0))'
 }
 
-# Confirm the configured queue status name exists on every mapped team.
+# Confirm the two statuses the intake loop turns on exist on every mapped team:
+# the queue status that triggers a pickup, and the in-progress status that
+# claims it.
 #
-# A silently dead trigger is the worst outcome this integration can have,
-# because it is indistinguishable from an empty queue: the poller blocks, arm
-# reported success, and the captain believes intake is live. The name is now the
-# whole trigger, so a typo, a case difference, or a column renamed in Linear
-# has to be caught somewhere - and it is caught here, once, where an operator is
-# present, rather than on every poll.
+# Both are checked because either one missing on a team closes a loop that runs
+# unattended. A queue status no board has is a silently dead trigger,
+# indistinguishable from an empty queue. An in-progress status a team lacks is
+# worse: the pickup fires, the claim refuses, the issue stays queued and
+# assigned, and the next poll picks it up again - a model turn burnt every poll
+# interval until someone notices. The write-back statuses are deliberately not
+# checked here; none of them can close a loop, because by the time they are used
+# the issue has already left the queue.
 #
-# The comparison is exact, the same rule the poller's server filter and
-# client-side re-check apply, so a name that passes here is a name that matches.
+# Team keys are the only per-team values in play and the status names are single
+# global settings, so this is where a board whose columns are named differently
+# from another board's is caught - once, at arm, where an operator is present,
+# out of the one response that already carries every mapped team's statuses.
+#
+# The comparison is exact, the same rule the poller's server filter, its
+# client-side re-check, and the claim gate apply, so a name that passes here is
+# a name that matches.
 #
 # On failure sets FM_LINEAR_VERIFY_ERROR to one sentence and
 # FM_LINEAR_VERIFY_DETAIL to the states listing, and returns 1. A check that
 # could not complete at all - Linear unreachable, credential rejected - says so
 # in its own words and is never phrased as a verified result.
-fm_linear_verify_queue_status() {
-  local body teams query code class missing key
+fm_linear_verify_statuses() {
+  local body teams want query code class missing key affected
   FM_LINEAR_VERIFY_ERROR=
   FM_LINEAR_VERIFY_DETAIL=
-  teams=$(fm_linear_team_keys_json 2>/dev/null) || teams=
-  if [ -z "$teams" ] || [ "$teams" = '[]' ]; then
-    FM_LINEAR_VERIFY_ERROR="LINEAR_TEAM_MAP names no teams to verify the queue status against"
+  # An in-progress status equal to the queue status claims nothing, so every
+  # pickup would refuse at the claim and be picked up again. That is the same
+  # loop, and it is knowable without asking Linear anything.
+  if [ "$FM_LINEAR_STATE_IN_PROGRESS" = "$FM_LINEAR_QUEUE_STATUS" ]; then
+    FM_LINEAR_VERIFY_ERROR="LINEAR_STATE_IN_PROGRESS and LINEAR_QUEUE_STATUS are both \"$FM_LINEAR_QUEUE_STATUS\"; claiming an issue would leave it in the queue and it would be picked up again"
     return 1
   fi
+  teams=$(fm_linear_team_keys_json 2>/dev/null) || teams=
+  if [ -z "$teams" ] || [ "$teams" = '[]' ]; then
+    FM_LINEAR_VERIFY_ERROR="LINEAR_TEAM_MAP names no teams to verify the configured statuses against"
+    return 1
+  fi
+  want=$(jq -n --arg q "$FM_LINEAR_QUEUE_STATUS" --arg p "$FM_LINEAR_STATE_IN_PROGRESS" \
+    '[{setting:"LINEAR_QUEUE_STATUS",name:$q},{setting:"LINEAR_STATE_IN_PROGRESS",name:$p}]') || {
+    FM_LINEAR_VERIFY_ERROR="cannot verify the configured statuses: the status list could not be built"
+    return 1
+  }
   body=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-linear-verify.XXXXXX") || {
-    FM_LINEAR_VERIFY_ERROR="cannot verify the queue status: no temporary file could be staged for the response"
+    FM_LINEAR_VERIFY_ERROR="cannot verify the configured statuses: no temporary file could be staged for the response"
     return 1
   }
   # shellcheck disable=SC2016 # $teams is the GraphQL variable this binds, not a shell expansion.
@@ -551,28 +574,35 @@ fm_linear_verify_queue_status() {
 }'
   code=$(fm_linear_query "$query" "$(jq -n --argjson t "$teams" '{teams:$t}')" "$body") || {
     rm -f -- "$body"
-    FM_LINEAR_VERIFY_ERROR="cannot verify the queue status: the workflow-status request could not be built"
+    FM_LINEAR_VERIFY_ERROR="cannot verify the configured statuses: the workflow-status request could not be built"
     return 1
   }
   class=$(fm_linear_result_class "$code" "$body")
   if [ "$class" != ok ]; then
-    FM_LINEAR_VERIFY_ERROR="cannot verify the queue status because the check did not complete ($class): $(fm_linear_result_detail "$code" "$body")"
+    FM_LINEAR_VERIFY_ERROR="cannot verify the configured statuses because the check did not complete ($class): $(fm_linear_result_detail "$code" "$body")"
     rm -f -- "$body"
     return 1
   fi
-  missing=$(jq -r --arg s "$FM_LINEAR_QUEUE_STATUS" --argjson t "$teams" '
+  # One line per configured status that any team lacks, naming every team that
+  # lacks it, so a board missing both is reported once and completely.
+  missing=$(jq -r --argjson t "$teams" --argjson want "$want" '
     [ .data.workflowStates.nodes[]? ] as $nodes
+    | $want[]
+    | . as $status
     | [ $t[]
         | . as $team
-        | select( any($nodes[]; (.team.key // "") == $team and (.name // "") == $s) | not ) ]
-    | join(" ")
+        | select( any($nodes[]; (.team.key // "") == $team and (.name // "") == $status.name) | not ) ] as $bad
+    | select(($bad | length) > 0)
+    | $status.setting + " \"" + $status.name + "\" is missing from team(s): " + ($bad | join(" "))
   ' "$body" 2>/dev/null) || missing=
   if [ -n "$missing" ]; then
     # shellcheck disable=SC2034 # Output globals read by sourcing callers.
-    FM_LINEAR_VERIFY_ERROR="no workflow status named \"$FM_LINEAR_QUEUE_STATUS\" on mapped team(s): $missing"
+    FM_LINEAR_VERIFY_ERROR="a configured workflow status does not exist on every mapped team"
+    affected=$(printf '%s\n' "$missing" | sed 's/^.*missing from team(s): //' | tr ' ' '\n' | sort -u)
     # shellcheck disable=SC2034 # Output globals read by sourcing callers.
     FM_LINEAR_VERIFY_DETAIL=$(
-      for key in $missing; do
+      printf '%s\n' "$missing"
+      for key in $affected; do
         printf 'team %s has:\n' "$key"
         if jq -e --arg k "$key" 'any(.data.workflowStates.nodes[]?; (.team.key // "") == $k)' "$body" >/dev/null 2>&1; then
           jq -r --arg k "$key" '.data.workflowStates.nodes[]? | select((.team.key // "") == $k) | "  " + (.name // "")' "$body"
