@@ -53,6 +53,7 @@
 #                                        FM_LINEAR_VERIFY_ERROR and
 #                                        FM_LINEAR_VERIFY_DETAIL and returns 1
 #   fm_linear_team_key_valid / _identifier_valid / _issue_id_valid / _url_valid
+#   fm_linear_state_type_valid         - one of Linear's closed workflow-status types
 #
 # NOT YET EXERCISED AGAINST A LIVE WORKSPACE. Every GraphQL document here is
 # written against Linear's published API, and the whole path is covered by
@@ -137,6 +138,16 @@ fm_linear_url_valid() {
 fm_linear_project_name_valid() {
   local LC_ALL=C
   [[ "${1-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]
+}
+
+# Linear's WorkflowState.type is declared a String, so the closed set lives here
+# rather than being assumed. It is the one status field printed as an identity
+# field rather than as content, so it is held to the same standard as the rest.
+fm_linear_state_type_valid() {
+  case "${1-}" in
+    triage|backlog|unstarted|started|completed|canceled) return 0 ;;
+  esac
+  return 1
 }
 
 # --- config ------------------------------------------------------------------

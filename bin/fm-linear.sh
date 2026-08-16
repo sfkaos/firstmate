@@ -125,6 +125,7 @@ GQL
   fm_linear_identifier_valid "$ISSUE_IDENTIFIER" || die "Linear returned an unusable identifier for $1"
   fm_linear_team_key_valid "$ISSUE_TEAM_KEY" || die "Linear returned an unusable team key for $1"
   fm_linear_url_valid "$ISSUE_URL" || ISSUE_URL=
+  fm_linear_state_type_valid "$ISSUE_STATE_TYPE" || ISSUE_STATE_TYPE=
 }
 
 cmd_check() {
@@ -158,7 +159,7 @@ cmd_show() {
   printf 'team_key: %s\n' "$ISSUE_TEAM_KEY"
   printf 'project: %s\n' "$project"
   [ -z "$ISSUE_URL" ] || printf 'url: %s\n' "$ISSUE_URL"
-  printf 'state_type: %s\n' "$ISSUE_STATE_TYPE"
+  [ -z "$ISSUE_STATE_TYPE" ] || printf 'state_type: %s\n' "$ISSUE_STATE_TYPE"
   query=$(cat <<'GQL'
 query($id: String!) {
   issue(id: $id) {

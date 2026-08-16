@@ -469,6 +469,11 @@ Both acknowledge the result; only `--claimed` re-arms.
 That is deliberate, and it covers more than a stuck write-back: `--claimed` means the issue left the queue, so watching again cannot return it, and `--failed` means it did not.
 A rejected credential, an incomplete configuration, an API failure, or an issue whose fields are unusable is `--failed` too - none of those left anything behind that a re-armed poller would not hit again immediately.
 A `--failed` finish therefore leaves intake disarmed on purpose, and firstmate says so; re-arm with `bin/fm-procevent-linear.sh arm` once the cause is fixed.
+The rule is uniform rather than narrowed to the failures that could actually loop: a failed comment disarms intake too, loudly and with the reason, which is the accepted cost of a rule that does not have to be re-verified every time a path is added.
+
+One limitation of the arm-time verification is worth knowing when choosing `LINEAR_STATE_SHAPING`: it is used on unmapped teams, and `arm` checks status names only against the teams in `LINEAR_TEAM_MAP`.
+An unroutable issue is by definition on a team outside that map, so Shaping is the one write-back status whose name cannot be verified at setup - there is no list of unmapped teams to verify it against.
+A wrong Shaping name surfaces as a failed move on the first unroutable pickup from that team, which disarms intake with the real error rather than looping.
 
 Only one home arms Linear intake, because two armed homes would race for the same issue and the board cannot tell them apart.
 `bin/fm-procevent-linear.sh retire` stops watching.

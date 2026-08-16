@@ -60,6 +60,17 @@ It covers every result where nothing about the world changed, so a re-armed poll
 Never call `bin/fm-procevent.sh handled` or `bin/fm-procevent-linear.sh arm` directly to end a result.
 `finish` is what keeps the acknowledgement and the arming in step, and it is why no class and no path can re-arm into a failure that is still there.
 
+**The rule is uniform on purpose: ANY Linear write-back that did not print its success line is `--failed`, whichever command it was.**
+Some of those failures provably could not loop on their own - a comment that did not post, for instance, once the unassign before it already took the issue off the queue.
+Narrowing the rule to only the commands that can loop is exactly the case-by-case reasoning that produced four separate loop bugs in this feature's review history, each one a path someone had reasoned was safe.
+A uniform rule is provable once; a narrowed one has to be re-verified every time a path or a command is added, and that re-verification is the step that keeps getting missed.
+The cost is real and accepted: a failed comment can disarm intake.
+It disarms **loudly**, with a concrete reason, rather than failing silently - and that is the trade being made deliberately.
+
+One limitation worth knowing when configuring it: `LINEAR_STATE_SHAPING` is used on unmapped teams, and `arm` verifies status names only against the teams in `LINEAR_TEAM_MAP`.
+An unroutable issue is by definition on a team that is not in that map, so Shaping is the one write-back status whose name cannot be checked at setup - `arm` has no list of unmapped teams to check it against.
+A Shaping name that is wrong for some team surfaces as a failed move on the first unroutable pickup from it, which disarms intake with the real error rather than looping.
+
 ## Handling a pickup wake
 
 1. **Drain and read.** The wake names the captured result at `state/procevent-inbox/linear-intake.<sequence>.result`.
